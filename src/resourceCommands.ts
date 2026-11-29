@@ -6,6 +6,7 @@ import { ctx } from './ctx';
 import { git, gitTry } from './git';
 import { addIgnoreEntries } from './ignore';
 import * as ops from './ops';
+import * as prompt from './prompt';
 import { parseStatus } from './parse';
 import { relPath } from './repos';
 import { groupTargetPaths, repositoryScopes } from './targetGrouping';
@@ -111,7 +112,7 @@ async function pickRevision(repo: string, rel: string, follow: boolean, title: s
     vscode.window.showInformationMessage('No history.');
     return undefined;
   }
-  const p = await vscode.window.showQuickPick(
+  const p = await prompt.pick(
     revs.map(r => ({ label: r.subject, description: `${short(r.hash)}  ${r.author}  ${r.date}`, detail: r.path && r.path !== rel ? r.path : undefined, r })),
     { title, matchOnDescription: true, matchOnDetail: true }
   );
@@ -177,7 +178,7 @@ export function registerResourceCommands(blame: Blame): vscode.Disposable[] {
         const [hash, parents, author, date, subject] = r.split('\n')[0].split('\x1f');
         return { hash, parent: parents.split(' ')[0], author, date, subject };
       });
-      const p = await vscode.window.showQuickPick(
+      const p = await prompt.pick(
         revs.map(r => ({ label: r.subject, description: `${short(r.hash)}  ${r.author}  ${r.date}`, r })),
         { title: `History of ${path.basename(rel)} lines ${a}-${b}`, matchOnDescription: true }
       );
@@ -229,16 +230,21 @@ export async function rollback(repo: string, rels: string[]): Promise<void> {
   // untracked files are moved to the Recycle Bin instead of being left as new
   // unversioned changes. Ignored files are not reported by status and remain untouched.
   const tracked = entries.filter(e => e.x !== '?' && e.y !== '?');
-  const resetPaths = [...new Set(tracked.map(e => e.path).filter(Boolean))];
-  const restorePaths = [...new Set(tracked.flatMap(e => [e.path, e.oldPath ?? '']).filter(Boolean))];
+  const resetPaths = [...new Set(tracked.flatMap(e => [e.path, e.oldPath ?? '']).filter(Boolean))];
+  const restorePaths = resetPaths;
   const removePaths = [...new Set(entries.filter(e => e.x === '?' || e.x === 'A' || e.x === 'C' || e.x === 'R').map(e => e.path))];
   const hasHead = !!(await gitTry(repo, ['rev-parse', '--verify', '--quiet', 'HEAD']));
 
   if (resetPaths.length && hasHead) {
     const reset = pathspec(resetPaths);
     if ((await ops.run(repo, ['reset', '-q', 'HEAD', ...reset.args], { input: reset.input })) === undefined) return;
-    const restore = pathspec(restorePaths);
-    if ((await ops.run(repo, ['restore', '--source=HEAD', '--worktree', '--ignore-unmatch', ...restore.args], { input: restore.input })) === undefined) return;
+    // git restore has no --ignore-unmatch; added files are not in HEAD and are removed below instead.
+    const inHead = new Set((await git(repo, ['ls-tree', '-r', '-z', '--name-only', '--full-tree', 'HEAD'])).split('\0'));
+    const existing = restorePaths.filter(p => inHead.has(p));
+    if (existing.length) {
+      const restore = pathspec(existing);
+      if ((await ops.run(repo, ['restore', '--source=HEAD', '--worktree', ...restore.args], { input: restore.input })) === undefined) return;
+    }
   } else if (resetPaths.length) {
     const reset = pathspec(resetPaths);
     if ((await ops.run(repo, ['rm', '--cached', '--quiet', '-r', '--ignore-unmatch', ...reset.args], { input: reset.input })) === undefined) return;

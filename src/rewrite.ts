@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { git, gitOk, gitTry } from './git';
 import * as ops from './ops';
+import * as prompt from './prompt';
 import { nameStatus, openChanges, revUri, short } from './uris';
 
 // Operations on one or more commits selected in the log. `hashes` are in log order (newest first).
@@ -85,7 +86,7 @@ export async function squashCommits(repo: string, hashes: string[]): Promise<voi
   const sorted = await oldestFirst(repo, hashes);
   const p = await plan(repo, sorted[0], sorted);
   const subjects = sorted.map(h => p.list.find(c => c.hash === h)?.subject ?? '');
-  const msg = await vscode.window.showInputBox({ title: `Squash ${sorted.length} commits`, prompt: 'Commit message of the squashed commit', value: subjects.join('; ') });
+  const msg = await prompt.input({ title: `Squash ${sorted.length} commits`, prompt: 'Commit message of the squashed commit', value: subjects.join('; ') });
   if (!msg?.trim()) return;
   if (!(await confirmRewrite(repo, sorted[0], `Squash ${sorted.length} commits into one?`, subjectList(sorted, p.list)))) return;
   const tmp = tempDir();
@@ -109,7 +110,7 @@ export async function editMessage(repo: string, hash: string): Promise<void> {
   if (hash === head) return ops.editHeadMessage(repo);
   const old = (await git(repo, ['log', '-1', '--format=%B', hash])).replace(/\s+$/, '');
   const [subject, ...rest] = old.split('\n');
-  const s = await vscode.window.showInputBox({ title: `Edit Commit Message of ${short(hash)}`, value: subject });
+  const s = await prompt.input({ title: `Edit Commit Message of ${short(hash)}`, value: subject });
   if (!s?.trim() || s === subject) return;
   const p = await plan(repo, hash, [hash]);
   if (!(await confirmRewrite(repo, hash, `Reword ${short(hash)}?`, `${subject}\n\u2192 ${s}`))) return;
@@ -146,7 +147,7 @@ export async function squashInto(repo: string, hash: string): Promise<void> {
   const p = await plan(repo, hash, [hash]);
   const old = (await git(repo, ['log', '-1', '--format=%B', hash])).replace(/\s+$/, '');
   const [subject, ...rest] = old.split('\n');
-  const s = await vscode.window.showInputBox({ title: `Squash staged changes into ${short(hash)}`, prompt: 'Commit message', value: subject });
+  const s = await prompt.input({ title: `Squash staged changes into ${short(hash)}`, prompt: 'Commit message', value: subject });
   if (!s?.trim()) return;
   if (!(await confirmRewrite(repo, hash, `Squash the staged changes into ${short(hash)}?`, `${subject}${s !== subject ? `\n\u2192 ${s}` : ''}`))) return;
   if ((await ops.run(repo, ['commit', '--fixup', hash])) === undefined) return;
@@ -170,7 +171,7 @@ export async function pushUpTo(repo: string, hash: string): Promise<void> {
   let remote = up ? remotes.filter(r => up.startsWith(r + '/')).sort((a, b) => b.length - a.length)[0] : undefined;
   let branch = up && remote ? up.slice(remote.length + 1) : cur;
   if (!remote) {
-    remote = remotes.length === 1 ? remotes[0] : await vscode.window.showQuickPick(remotes, { title: 'Push to remote' });
+    remote = remotes.length === 1 ? remotes[0] : await prompt.pick(remotes, { title: 'Push to remote' });
     if (!remote) return;
     branch = cur;
   }
@@ -186,7 +187,7 @@ export async function pushUpTo(repo: string, hash: string): Promise<void> {
 
 export async function showRepositoryAt(repo: string, hash: string): Promise<void> {
   const files = (await git(repo, ['ls-tree', '-r', '--name-only', '-z', hash])).split('\0').filter(Boolean);
-  const p = await vscode.window.showQuickPick(files, { title: `Repository at ${short(hash)} (${files.length} files)`, matchOnDescription: true });
+  const p = await prompt.pick(files, { title: `Repository at ${short(hash)} (${files.length} files)`, placeHolder: 'Type to filter files' });
   if (!p) return;
   const doc = await vscode.workspace.openTextDocument(revUri(repo, p, hash));
   await vscode.window.showTextDocument(doc, { preview: true });

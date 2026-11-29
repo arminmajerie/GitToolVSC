@@ -54,4 +54,11 @@ test('checkout conflict view validates diff requests and resolves only explicit 
   const result = checkout.showCheckoutConflict('repo', 'main', message);
   await receive({ type: 'cancel' });
   assert.equal(await result, undefined);
+  const smart = checkout.showCheckoutConflict('repo', 'main', message, ['other.txt', 'dir/file.ts']);
+  await receive({ type: 'smart', indexes: [1, 7, -1, 'x'] });
+  assert.deepEqual(await smart, { smart: ['other.txt'] }, 'blocking files are listed first, invalid indexes are ignored');
+  const html = checkout.checkoutConflictHtml('repo', 'main', ['a.txt', 'b.txt'], message, ['a.txt']);
+  assert.equal(html.match(/class="pick"/g).length, 2, 'every changed file has a checkbox');
+  assert.equal(html.match(/blocks checkout/g).length, 1);
+  assert.ok(html.includes('Smart Checkout (keep checked files)'));
 });

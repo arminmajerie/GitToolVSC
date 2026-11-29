@@ -1,9 +1,10 @@
 body.page-log { background: var(--vscode-panel-background, var(--vscode-editor-background)); }
-.log-root { display: flex; height: 100%; width: 100%; }
+.log-root { height: 100%; width: 100%; }
+.center-row { display: flex; height: 100%; width: 100%; min-width: 0; }
 
 .branches-strip { display: flex; flex-direction: column; padding: 2px; border-right: 1px solid var(--vscode-panel-border, transparent); }
 .branches-pane { display: flex; flex: none; min-width: 120px; overflow: hidden; }
-.branches-pane.fill, .details-pane.fill { flex: 1; width: auto; min-width: 0; }
+.branches-pane.fill, .details-pane.fill { flex: 1; width: auto; height: 100%; min-width: 0; }
 .vtoolbar { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 4px 2px; border-right: 1px solid var(--vscode-panel-border, transparent); }
 .branches-main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .branch-search { display: flex; align-items: center; gap: 2px; padding: 4px; }
@@ -17,7 +18,7 @@ body.page-log { background: var(--vscode-panel-background, var(--vscode-editor-b
 .tree-row.branch.current > .name { font-weight: 600; }
 .head-row { cursor: default; }
 
-.center { flex: 1; display: flex; flex-direction: column; min-width: 200px; }
+.center { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 .filterbar { display: flex; align-items: center; gap: 6px; padding: 4px 6px; flex: none; flex-wrap: wrap; border-bottom: 1px solid var(--vscode-panel-border, transparent); }
 .searchbox {
   display: flex; align-items: center; gap: 2px; padding: 0 2px 0 6px; width: 260px;
@@ -116,7 +117,7 @@ body.resizing-col, body.resizing-col * { cursor: col-resize !important; user-sel
 .details-pane { display: flex; flex-direction: column; flex: none; min-width: 160px; overflow: hidden; position: relative; }
 .files { flex: 1; overflow: auto; min-height: 40px; }
 .tree-row.root { cursor: default; }
-.message { flex: none; overflow: auto; padding: 6px 10px; }
+.message { flex: 1; min-height: 0; overflow: auto; padding: 6px 10px; }
 .msg-text { white-space: pre-wrap; font-family: var(--vscode-editor-font-family); margin-bottom: 8px; user-select: text; }
 .meta { margin: 2px 0; user-select: text; }
 .meta.dim { margin-left: 0; white-space: normal; }

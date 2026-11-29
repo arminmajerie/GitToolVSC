@@ -99,3 +99,19 @@ export async function parentRef(repo: string, hash: string): Promise<string> {
 export async function existsAt(repo: string, ref: string, rel: string): Promise<boolean> {
   return gitOk(repo, ['cat-file', '-e', `${ref}:${rel}`]);
 }
+
+/** Opens the local file; a deleted file shows its staged or HEAD version read-only instead of failing. */
+export async function openWorkingFile(repo: string, rel: string, options: vscode.TextDocumentShowOptions = {}): Promise<void> {
+  const uri = workUri(repo, rel);
+  try {
+    await vscode.workspace.fs.stat(uri);
+    await vscode.window.showTextDocument(uri, options);
+    return;
+  } catch { /* deleted locally */ }
+  const ref = (await existsAt(repo, INDEX, rel)) ? INDEX : (await existsAt(repo, 'HEAD', rel)) ? 'HEAD' : undefined;
+  if (ref === undefined) {
+    void vscode.window.showInformationMessage(`${rel} no longer exists locally.`);
+    return;
+  }
+  await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(revUri(repo, rel, ref)), { preview: true, ...options });
+}

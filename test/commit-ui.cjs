@@ -9,14 +9,13 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     await page.setContent('<div id="app"></div>');
-    await page.addStyleTag({ content: fs.readFileSync(path.join(__dirname, '../media/common.css'), 'utf8') + fs.readFileSync(path.join(__dirname, '../media/commit.css'), 'utf8') });
+    await page.addStyleTag({ content: fs.readFileSync(path.join(__dirname, '../media/dist/commit.css'), 'utf8') });
     await page.evaluate(() => {
       window.sent = [];
       window.acquireVsCodeApi = () => ({ getState: () => ({}), setState: () => {}, postMessage: m => window.sent.push(m) });
       window.vscgitAssets = { push: 'data:image/png;base64,', forcePush: 'data:image/png;base64,' };
     });
-    await page.addScriptTag({ content: fs.readFileSync(path.join(__dirname, '../media/common.js'), 'utf8') });
-    await page.addScriptTag({ content: fs.readFileSync(path.join(__dirname, '../media/commit.js'), 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync(path.join(__dirname, '../media/dist/commit.js'), 'utf8') });
     await page.evaluate(() => {
       window.dispatchEvent(new MessageEvent('message', { data: { type: 'init' } }));
       const repo = (name, staged, unstaged, checked = true) => ({ repo: '/work/' + name, repoName: name, branch: 'main', checked, staged, unstaged, untracked: [], conflicts: [] });
@@ -27,13 +26,28 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       ] } }));
     });
     assert.equal(await page.locator('.repository-tree').count(), 0);
+    const tabOrder = await page.locator('.tabs > .tab, .tabs > .repo').allTextContents();
+    assert.deepEqual(tabOrder.map(text => text.trim()), ['Commit', 'Shelf', 'parent']);
+    const branchAboveMessage = await page.locator('.current-branch').evaluate(branch => branch.getBoundingClientRect().bottom <= document.querySelector('textarea.msg').getBoundingClientRect().top);
+    assert.equal(branchAboveMessage, true, 'branch label must be above the commit message box');
+    await page.locator('.tabs > .repo').click();
+    assert.equal(await page.locator('.repository-menu').count(), 1, 'repository picker must render inside the webview');
+    assert.deepEqual(await page.locator('.repository-menu-entry').allTextContents(), ['parent', 'ib-server', 'sibling']);
+    await page.locator('.repository-menu-entry').filter({ hasText: 'ib-server' }).click();
+    assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), { type: 'selectRepo', repo: '/work/ib-server' });
+    assert.equal(await page.locator('.repository-menu').count(), 0);
     await page.locator('textarea.msg').fill('Publish staged changes');
     await page.getByRole('button', { name: 'Commit&Push', exact: true }).click();
-    assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), { type: 'commitChecked', message: 'Publish staged changes', amend: false, push: true });
+    assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), { type: 'commitChecked', message: 'Publish staged changes', amend: false, push: true, files: [
+      { repo: '/work/ib-server', group: 'staged', paths: ['crates/core.rs'] },
+      { repo: '/work/sibling', group: 'staged', paths: ['package.json'] }
+    ] }, 'staged files start checked; unstaged and unversioned files do not');
     await page.locator('textarea.msg').evaluate(editor => { editor.style.height = '1000px'; });
     await page.evaluate(() => window.dispatchEvent(new MessageEvent('message', { data: { type: 'batchProgress', message: 'Batch ended. Refreshing repositories…' } })));
     for (const [width, height] of [[320, 420], [700, 420], [700, 900]]) {
       await page.setViewportSize({ width, height });
+      // The dockview splitview relayouts from a ResizeObserver; wait for it.
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       for (const name of ['Commit', 'Commit&Push', 'Push', 'Force push']) {
         const bounds = await page.locator('.commit-box').getByRole('button', { name, exact: true }).boundingBox();
         assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= width && bounds.y >= 0 && bounds.y + bounds.height <= height, `${name} must remain inside a ${width}x${height}px panel during progress`);
@@ -60,8 +74,8 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
       await page.screenshot({ path: path.join(__dirname, `../commit-tree-${width}.png`), fullPage: true });
     }
     await page.setViewportSize({ width: 700, height: 900 });
-    await page.getByTitle('Unstage folder', { exact: true }).click();
-    assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), { type: 'unstage', repo: '/work/ib-server', paths: ['crates/core.rs'] });
+    await page.locator('.tree-row.dir').filter({ hasText: 'crates' }).getByTitle('Unstage 1 checked file', { exact: true }).click();
+    assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), { type: 'groupOperation', operation: 'unstage', files: [{ repo: '/work/ib-server', group: 'staged', paths: ['crates/core.rs'] }] });
     await page.getByRole('button', { name: 'Push', exact: true }).click();
     assert.deepEqual(await page.evaluate(() => window.sent.at(-1)), { type: 'pushChecked' });
     await page.evaluate(() => {

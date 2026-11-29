@@ -3,13 +3,19 @@ import * as vscode from 'vscode';
 import { ctx, LogHost } from './ctx';
 import { git, gitTry, output } from './git';
 import { webviewHtml } from './html';
+import { BranchOrder, presentBranches } from './branchList';
 import * as ops from './ops';
+import { registerPromptHost } from './prompt';
 import { Commit, escapeBre, FileChange, LOG_FORMAT, parseLog, RefInfo } from './parse';
 import { repoName, samePath } from './repos';
 import { mapBounded } from './asyncCache';
 import { mergeRepositoryLogs, RepositoryCommit } from './repositoryLog';
 import { PersistentHistory, SnapshotStore } from './persistentHistory';
 import { commitChanges, diffFile, EMPTY, nameStatus, openChanges, short } from './uris';
+
+function branchOrderKey(repo: string): string {
+  return 'vscgit.branchOrder:' + repo.toLowerCase();
+}
 
 export interface LogFilter {
   text: string;
@@ -69,6 +75,7 @@ export class LogController implements vscode.Disposable {
   private ready = false;
   private readonly views = new Map<vscode.Webview, Part>();
   private readonly readyViews = new Set<vscode.Webview>();
+  private readonly listeners = new Set<(message: any) => void>();
   private readonly cache = new Map<string, unknown>();
   private readonly disposables: vscode.Disposable[] = [];
 
@@ -106,9 +113,37 @@ export class LogController implements vscode.Disposable {
     return this.views.size > 0;
   }
 
+  /** Subscribes a native view to the messages the webviews receive; replays the cached state. */
+  listen(fn: (message: any) => void): vscode.Disposable {
+    this.listeners.add(fn);
+    for (const t of CACHED) {
+      const c = this.cache.get(t);
+      if (c) fn(c);
+    }
+    return { dispose: () => this.listeners.delete(fn) };
+  }
+
+  /** Handles a request from a native view exactly like the same webview message. */
+  async request(message: { type: string; [k: string]: unknown }): Promise<void> {
+    await this.start();
+    await this.onMessage(message, undefined, 'branches');
+  }
+
+  async start(): Promise<void> {
+    if (this.ready) return;
+    this.ready = true;
+    await this.restoreSnapshot();
+    if (!this.repo && this.mode === 'main') {
+      await ctx.repos.ready;
+      this.repo = ctx.repos.current ?? (await ctx.repos.require());
+    }
+    void this.refresh(true).catch(ops.showGitError);
+  }
+
   post(msg: { type: string; [k: string]: unknown }): void {
     if (CACHED.has(msg.type)) this.cache.set(msg.type, msg);
     for (const w of this.views.keys()) if (this.readyViews.has(w)) void w.postMessage(msg);
+    for (const fn of this.listeners) fn(msg);
   }
 
   /** Applies an external request (branch/range/select). */
@@ -126,10 +161,11 @@ export class LogController implements vscode.Disposable {
     }
   }
 
-  private async onMessage(m: any, webview: vscode.Webview, part: Part): Promise<void> {
+  private async onMessage(m: any, webview: vscode.Webview | undefined, part: Part): Promise<void> {
     const repo = this.repo;
     switch (m.type) {
       case 'ready':
+        if (!webview) return;
         this.readyViews.add(webview);
         void webview.postMessage({ type: 'init', opts: ctx.ext.globalState.get('vscgit.logUi') ?? {}, mode: this.mode, part });
         if (this.ready) {
@@ -139,13 +175,7 @@ export class LogController implements vscode.Disposable {
           }
           return;
         }
-        this.ready = true;
-        await this.restoreSnapshot();
-        if (!this.repo && this.mode === 'main') {
-          await ctx.repos.ready;
-          this.repo = ctx.repos.current ?? (await ctx.repos.require());
-        }
-        void this.refresh(true).catch(ops.showGitError);
+        await this.start();
         return;
       case 'locate':
         this.post({ type: 'reveal', hash: m.hash, name: m.name });
@@ -169,7 +199,7 @@ export class LogController implements vscode.Disposable {
       case 'menu': {
         if (m.what !== 'paths' && m.what !== 'repositories') break;
         const tree = await ctx.repos.treeOf(repo);
-        void webview.postMessage({ type: 'menuData', what: m.what, items: tree.map(node => ({
+        void webview?.postMessage({ type: 'menuData', what: m.what, items: tree.map(node => ({
           label: repoName(node.repo), value: node.repo, description: node.repo,
           checked: this.selectedRepositories === undefined || this.selectedRepositories.some(r => samePath(r, node.repo))
         })) });
@@ -244,7 +274,7 @@ export class LogController implements vscode.Disposable {
         const owner = commit.repo ?? repo;
         const args = commit.p.length ? ['diff', '--shortstat', commit.p[0], commit.h] : ['show', '--shortstat', '--format=', commit.h];
         const out = await this.history.read(owner, args, async () => await gitTry(owner, args) ?? '');
-        void webview.postMessage({ type: 'commitStats', hash: commit.h, text: out.trim() || 'No file changes' });
+        void webview?.postMessage({ type: 'commitStats', hash: commit.h, text: out.trim() || 'No file changes' });
         break;
       }
       case 'text':
@@ -260,9 +290,6 @@ export class LogController implements vscode.Disposable {
         if (m.what === 'paths') { this.filter.paths = []; this.selectedRepositories = undefined; }
         await this.reloadLog();
         break;
-      case 'pick':
-        if (await this.pick(repo, m.what)) await this.reloadLog();
-        break;
       case 'branchFilter':
         this.filter.branch = m.ref || undefined;
         this.filter.range = undefined;
@@ -273,6 +300,15 @@ export class LogController implements vscode.Disposable {
         else if (m.action === 'fetch') await ops.fetch(repo);
         else await ops.branchAction(repo, m.action, { kind: m.kind, name: m.name });
         break;
+      case 'reorderBranches': {
+        if ((m.kind !== 'local' && m.kind !== 'remote') || !Array.isArray(m.names)) break;
+        const names = m.names.filter((name: unknown): name is string => typeof name === 'string' && name.length > 0);
+        const key = branchOrderKey(repo);
+        const prev = ctx.ext.globalState.get<BranchOrder>(key) ?? {};
+        await ctx.ext.globalState.update(key, { ...prev, [m.kind]: names });
+        await this.refresh(true);
+        break;
+      }
       case 'commitAction':
         if (m.action === 'cherryPick') {
           const selected = (m.hashes as string[]).map(hash => this.commits.find(c => c.h === hash) as RepositoryCommit | undefined);
@@ -286,101 +322,6 @@ export class LogController implements vscode.Disposable {
         await this.reloadLog(true);
         break;
     }
-  }
-
-  private async pick(repo: string, what: string): Promise<boolean> {
-    const f = this.filter;
-    if (what === 'branch') {
-      const all = await ops.refs(repo);
-      type It = vscode.QuickPickItem & { v?: string };
-      const items: It[] = [{ label: 'All', description: 'all branches and tags' }, { label: 'HEAD', description: 'current branch', v: 'HEAD' }];
-      for (const [label, kind] of [['Local', 'local'], ['Remote', 'remote'], ['Tags', 'tag']] as const) {
-        const list = all.filter(r => r.kind === kind);
-        if (!list.length) continue;
-        items.push({ label, kind: vscode.QuickPickItemKind.Separator });
-        items.push(...list.map(r => ({ label: r.name, v: r.name })));
-      }
-      const p = await vscode.window.showQuickPick(items, { title: 'Filter by branch' });
-      if (!p) return false;
-      f.branch = p.v;
-      f.range = undefined;
-      return true;
-    }
-    if (what === 'user') {
-      const me = await ops.meAuthor(repo);
-      const out = (await gitTry(repo, ['shortlog', '-sne', '--branches', '--remotes', 'HEAD'])) ?? '';
-      type It = vscode.QuickPickItem & { a: { label: string; pattern: string } };
-      const seen = new Set<string>();
-      const items: It[] = [{ label: 'me', description: me.replace(/\\/g, ''), a: { label: 'me', pattern: me }, picked: f.authors.some(a => a.pattern === me) }];
-      for (const line of out.split('\n')) {
-        const m = /^\s*(\d+)\s+(.*?)\s+<([^>]*)>\s*$/.exec(line);
-        if (!m || seen.has(m[3].toLowerCase())) continue;
-        seen.add(m[3].toLowerCase());
-        const pattern = escapeBre(m[3] || m[2]);
-        items.push({ label: m[2], description: `${m[3]}  (${m[1]})`, a: { label: m[2], pattern }, picked: f.authors.some(a => a.pattern === pattern) });
-      }
-      const p = await vscode.window.showQuickPick(items, { title: 'Filter by user (select none for all users)', canPickMany: true, matchOnDescription: true });
-      if (!p) return false;
-      f.authors = p.map(i => i.a);
-      return true;
-    }
-    if (what === 'date') {
-      const p = await vscode.window.showQuickPick(
-        [
-          { label: 'All' },
-          { label: 'Last 24 hours', since: '24 hours ago' },
-          { label: 'Last 7 days', since: '7 days ago' },
-          { label: 'Last 30 days', since: '30 days ago' },
-          { label: 'Last year', since: '1 year ago' },
-          { label: 'Select...', custom: true }
-        ] as (vscode.QuickPickItem & { since?: string; custom?: boolean })[],
-        { title: 'Filter by date' }
-      );
-      if (!p) return false;
-      if (p.custom) {
-        const re = /^(\d{4}-\d{2}-\d{2})?$/;
-        const v = (s: string) => (re.test(s.trim()) ? undefined : 'Use YYYY-MM-DD');
-        const since = await vscode.window.showInputBox({ title: 'Since (YYYY-MM-DD, empty = no limit)', value: f.since && re.test(f.since) ? f.since : '', validateInput: v });
-        if (since === undefined) return false;
-        const until = await vscode.window.showInputBox({ title: 'Until (YYYY-MM-DD, empty = no limit)', validateInput: v });
-        if (until === undefined) return false;
-        f.since = since.trim() || undefined;
-        f.until = until.trim() ? `${until.trim()} 23:59:59` : undefined;
-        f.dateLabel = [since.trim() || '...', until.trim() || '...'].join(' \u2013 ');
-      } else {
-        f.since = p.since;
-        f.until = undefined;
-        f.dateLabel = p.since ? p.label : undefined;
-      }
-      return true;
-    }
-    if (what === 'paths') {
-      const tree = await ctx.repos.treeOf(repo);
-      const items = tree.map(node => ({ label: repoName(node.repo), description: node.repo, repo: node.repo,
-        picked: this.selectedRepositories === undefined || this.selectedRepositories.some(r => samePath(r, node.repo)) }));
-      const picked = await vscode.window.showQuickPick(items, {
-        title: 'Paths — repositories', canPickMany: true, matchOnDescription: true,
-        placeHolder: 'All repositories are selected by default. Use the top checkbox to select or clear all.',
-      });
-      if (!picked) return false;
-      this.selectedRepositories = picked.length === items.length ? undefined : picked.map(item => item.repo);
-      return true;
-    }
-    if (what === 'options') {
-      const items: (vscode.QuickPickItem & { k: string })[] = [
-        { label: 'Topological order', description: 'keep branches together instead of sorting by date', k: 'topo', picked: f.order === 'topo' },
-        { label: 'First parent only', description: '--first-parent', k: 'fp', picked: f.firstParent },
-        { label: 'Hide merge commits', description: '--no-merges', k: 'nm', picked: f.noMerges }
-      ];
-      const p = await vscode.window.showQuickPick(items, { title: 'Log options', canPickMany: true });
-      if (!p) return false;
-      const ks = new Set(p.map(i => i.k));
-      f.order = ks.has('topo') ? 'topo' : 'date';
-      f.firstParent = ks.has('fp');
-      f.noMerges = ks.has('nm');
-      return true;
-    }
-    return false;
   }
 
   private filterState(): { type: string; [k: string]: unknown } {
@@ -434,7 +375,8 @@ export class LogController implements vscode.Disposable {
     const { allRefs, head, cur } = state;
     this.userEmail = state.me;
     const headHash = head?.trim() ?? '';
-    const sig = headHash + '|' + (cur ?? '') + '|' + allRefs.map(r => r.kind + r.name + r.hash + (r.track ?? '')).join('|') + '|' + [...ops.favorites(repo)].join(',');
+    const order = ctx.ext?.globalState?.get<BranchOrder>(branchOrderKey(repo));
+    const sig = headHash + '|' + (cur ?? '') + '|' + allRefs.map(r => r.kind + r.name + r.hash + (r.track ?? '')).join('|') + '|' + [...ops.favorites(repo)].join(',') + '|' + JSON.stringify(order ?? {});
     if (!force && sig === this.sig) return false;
     this.sig = sig;
     this.post(this.filterState());
@@ -446,14 +388,18 @@ export class LogController implements vscode.Disposable {
   private sendBranches(repo: string, all: RefInfo[], head: string, cur: string | undefined): void {
     const fav = ops.favorites(repo);
     const map = (r: RefInfo) => ({ name: r.name, hash: r.hash, upstream: r.upstream, track: r.track, favorite: fav.has(`${r.kind}:${r.name}`) });
+    const order = ctx.ext?.globalState?.get<BranchOrder>(branchOrderKey(repo));
+    const presented = presentBranches(head, cur, all.filter(r => r.kind === 'local').map(map), all.filter(r => r.kind === 'remote').map(map), order);
     this.post({
       type: 'branches',
       repo,
-      current: cur,
+      current: presented.current,
+      detached: presented.detached,
       head,
-      local: all.filter(r => r.kind === 'local').map(map),
-      remote: all.filter(r => r.kind === 'remote').map(map),
-      tags: all.filter(r => r.kind === 'tag').sort((a, b) => b.date - a.date).map(map)
+      local: presented.local,
+      remote: presented.remote,
+      tags: all.filter(r => r.kind === 'tag').sort((a, b) => b.date - a.date).map(map),
+      customOrder: !!order?.local?.length || !!order?.remote?.length
     });
   }
 
@@ -646,14 +592,15 @@ async function isDir(repo: string, rel: string): Promise<boolean> {
 
 /** Hosts the Branches / Log / Changes panel views (one shared state) and file history editor tabs. */
 export class LogViews implements LogHost, vscode.Disposable {
-  private readonly main = new LogController('main', undefined);
+  readonly main = new LogController('main', undefined);
   private readonly histories = new Set<LogController>();
 
   provider(part: Part): vscode.WebviewViewProvider {
     return {
       resolveWebviewView: (view: vscode.WebviewView) => {
+        const host = registerPromptHost(view.webview, { visible: () => view.visible, reveal: () => view.show(false) });
         const d = this.main.attach(view.webview, part);
-        view.onDidDispose(() => d.dispose());
+        view.onDidDispose(() => { host.dispose(); d.dispose(); });
       }
     };
   }
@@ -672,9 +619,11 @@ export class LogViews implements LogHost, vscode.Disposable {
       panel.iconPath = vscode.Uri.joinPath(ctx.ext.extensionUri, 'media', 'git-tool.svg');
       const c = new LogController('history', repo);
       c.filter = { ...defaultFilter(), paths: opts.paths };
+      const host = registerPromptHost(panel.webview, { visible: () => panel.visible, reveal: () => panel.reveal() });
       c.attach(panel.webview, 'all');
       this.histories.add(c);
       panel.onDidDispose(() => {
+        host.dispose();
         c.dispose();
         this.histories.delete(c);
       });

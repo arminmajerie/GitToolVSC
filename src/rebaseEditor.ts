@@ -5,6 +5,7 @@ import { ctx } from './ctx';
 import { git } from './git';
 import { webviewHtml } from './html';
 import * as ops from './ops';
+import { registerPromptHost } from './prompt';
 import { repoName } from './repos';
 import { confirmRewrite, plan, posix, runTodo, tempDir } from './rewrite';
 import { short } from './uris';
@@ -32,6 +33,8 @@ export async function interactiveRebase(repo: string, from: string): Promise<voi
     localResourceRoots: [vscode.Uri.joinPath(ctx.ext.extensionUri, 'media')]
   });
   panel.iconPath = vscode.Uri.joinPath(ctx.ext.extensionUri, 'media', 'git-tool.svg');
+  const host = registerPromptHost(panel.webview, { visible: () => panel.visible, reveal: () => panel.reveal() });
+  panel.onDidDispose(() => host.dispose());
   panel.webview.html = webviewHtml(panel.webview, ctx.ext.extensionUri, 'rebase');
   panel.webview.onDidReceiveMessage(async m => {
     try {

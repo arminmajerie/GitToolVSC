@@ -6,7 +6,6 @@ const path = require('node:path');
 test('log defaults to every repository, inline controls reach Git options, details retain ownership and filters preempt blocked reads', async () => {
   const tree = [{ repo: 'E:/workspace' }, { repo: 'E:/workspace/child', parent: 'E:/workspace', path: 'child' }];
   const calls = [], messages = [];
-  let choice, picker;
   let slowRoot, rootEntered;
   const git = async (repo, args) => {
     calls.push({ repo, args });
@@ -21,8 +20,7 @@ test('log defaults to every repository, inline controls reach Git options, detai
   const load = Module._load;
   Module._load = function(id, parent, main) {
     if (id === 'vscode') return {
-      workspace: { getConfiguration: () => ({ get: (_, fallback) => fallback }) },
-      window: { showQuickPick: async (items, options) => { picker = { items, options }; return choice === 'all' ? items : choice === 'none' ? [] : [items[1]]; } }
+      workspace: { getConfiguration: () => ({ get: (_, fallback) => fallback }) }
     };
     if (parent?.filename.endsWith(`${path.sep}logView.js`)) {
       if (id === './ctx') return { ctx: { repos: { treeOf: async () => tree, onDidChange: () => ({}), onDidChangeMeta: () => ({}), onDidChangeCurrent: () => ({}) } } };
@@ -48,20 +46,21 @@ test('log defaults to every repository, inline controls reach Git options, detai
   await controller.refresh(true);
   assert.equal(calls.filter(c => c.args[0] === 'log').length, 4, 'this storage-disabled mock reads fresh data; durable reuse is exercised with real repositories in logPersistent.test.js');
 
-  choice = 'one';
-  await controller.pick(tree[0].repo, 'paths');
-  assert.equal(picker.options.canPickMany, true);
-  assert.ok(picker.items.every(item => item.picked), 'all roots checked on first open');
+  const menuMessages = [];
+  const webview = { postMessage: msg => menuMessages.push(msg) };
+  await controller.onMessage({ type: 'menu', what: 'paths' }, webview, 'commits');
+  assert.ok(menuMessages.at(-1).items.every(i => i.checked), 'all roots checked on first open');
+  await controller.onMessage({ type: 'setRepositories', repositories: [tree[1].repo] }, webview, 'commits');
   await controller.refresh(true);
   assert.equal(messages.filter(m => m.type === 'log').at(-1).commits.length, 1);
-  choice = 'none'; await controller.pick(tree[0].repo, 'paths'); await controller.refresh(true);
+  await controller.onMessage({ type: 'setRepositories', repositories: [] }, webview, 'commits');
+  await controller.refresh(true);
   assert.equal(messages.filter(m => m.type === 'log').at(-1).commits.length, 0);
-  choice = 'all'; await controller.pick(tree[0].repo, 'paths'); await controller.refresh(true);
+  await controller.onMessage({ type: 'setRepositories', repositories: tree.map(n => n.repo) }, webview, 'commits');
+  await controller.refresh(true);
   assert.equal(controller.filterState().paths, 'All repositories');
   assert.equal(messages.filter(m => m.type === 'log').at(-1).commits.length, 2);
 
-  const menuMessages = [];
-  const webview = { postMessage: msg => menuMessages.push(msg) };
   await controller.onMessage({ type: 'menu', what: 'paths' }, webview, 'commits');
   assert.equal(menuMessages.at(-1).type, 'menuData');
   assert.ok(menuMessages.at(-1).items.every(i => i.checked));

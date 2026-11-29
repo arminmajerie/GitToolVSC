@@ -71,9 +71,49 @@ input[type=text]:focus, textarea:focus { border-color: var(--vscode-focusBorder)
 .st-u > .name { color: var(--vscode-gitDecoration-untrackedResourceForeground); }
 .st-c > .name { color: var(--vscode-gitDecoration-conflictingResourceForeground); }
 
-.splitter { width: 4px; flex: none; cursor: col-resize; background: transparent; border-left: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, transparent)); }
-.splitter:hover { background: var(--vscode-sash-hoverBorder); }
-.hsplitter { height: 4px; flex: none; cursor: row-resize; border-top: 1px solid var(--vscode-panel-border, var(--vscode-widget-border, transparent)); }
-.hsplitter:hover { background: var(--vscode-sash-hoverBorder); }
-
 .sep { height: 1px; width: 18px; margin: 4px auto; background: var(--vscode-panel-border, var(--vscode-widget-border, #8884)); }
+
+.gt-prompt-backdrop { position: fixed; inset: 0; z-index: 1000; background: transparent; }
+.gt-prompt {
+  position: fixed; z-index: 1001; display: flex; flex-direction: column; gap: 4px; min-height: 0; padding: 6px;
+  background: var(--vscode-quickInput-background, var(--vscode-editorWidget-background, #252526));
+  color: var(--vscode-quickInput-foreground, var(--vscode-foreground));
+  border: 1px solid var(--vscode-widget-border, var(--vscode-editorWidget-border, #454545)); border-radius: 6px;
+  box-shadow: 0 4px 16px var(--vscode-widget-shadow, #0009);
+}
+.gt-prompt.busy { opacity: .75; }
+.gt-prompt-title { font-weight: 600; padding: 2px 2px 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gt-prompt-input { width: 100%; padding: 4px 6px; flex: none; }
+.gt-prompt-text { color: var(--vscode-descriptionForeground); padding: 0 2px; overflow-wrap: anywhere; }
+.gt-prompt-error { color: var(--vscode-errorForeground, #f48771); padding: 0 2px; overflow-wrap: anywhere; }
+.gt-prompt-all { display: flex; align-items: center; gap: 6px; padding: 2px 6px; cursor: pointer; color: var(--vscode-descriptionForeground); }
+.gt-prompt-list { flex: 1 1 auto; min-height: 0; overflow: auto; }
+.gt-prompt-heading { padding: 6px 6px 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--vscode-descriptionForeground); border-top: 1px solid var(--vscode-widget-border, #8883); }
+.gt-prompt-heading:first-child { border-top: 0; }
+.gt-prompt-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; padding: 3px 6px; border-radius: 3px; cursor: pointer; }
+.gt-prompt-row.active { background: var(--vscode-quickInputList-focusBackground, var(--vscode-list-activeSelectionBackground)); color: var(--vscode-quickInputList-focusForeground, var(--vscode-list-activeSelectionForeground, inherit)); }
+.gt-prompt-row.picked .gt-prompt-label { font-weight: 600; }
+.gt-prompt-row input { flex: none; margin: 0; }
+.gt-prompt-main { display: flex; align-items: baseline; gap: 8px; flex: 1 1 0; min-width: 0; }
+.gt-prompt-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; min-width: 0; }
+.gt-prompt-desc { color: var(--vscode-descriptionForeground); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1000 auto; min-width: 0; }
+.gt-prompt-row.active .gt-prompt-desc, .gt-prompt-row.active .gt-prompt-detail { color: inherit; opacity: .85; }
+.gt-prompt-detail { flex-basis: 100%; color: var(--vscode-descriptionForeground); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.gt-prompt-row[hidden], .gt-prompt-heading[hidden], .gt-prompt-more[hidden] { display: none; }
+.gt-prompt-more, .gt-prompt-empty { padding: 4px 6px; color: var(--vscode-descriptionForeground); font-style: italic; }
+.gt-prompt-footer { display: flex; justify-content: flex-end; gap: 6px; flex: none; }
+.gt-prompt-footer button { padding: 2px 12px; }
+
+/* dockview splitview themed like VS Code sashes */
+.gt-split-host { position: relative; flex: 1 1 auto; width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; }
+.gt-split { width: 100%; height: 100%; --dv-separator-border: var(--vscode-panel-border, var(--vscode-widget-border, transparent)); }
+.gt-split .dv-view, .gt-split .dv-sash { transition: none !important; transform: none !important; will-change: auto !important; }
+.gt-split .dv-split-view-container .dv-sash-container .dv-sash { background-color: transparent !important; z-index: 10; }
+.gt-split .dv-split-view-container .dv-sash-container .dv-sash::after { display: none; }
+.gt-split .dv-split-view-container .dv-sash-container .dv-sash.dv-enabled:hover,
+.gt-split .dv-split-view-container .dv-sash-container .dv-sash.dv-enabled:active { background-color: var(--vscode-sash-hoverBorder, #0078d4) !important; transition: background-color .1s .3s !important; }
+.gt-split .dv-split-view-container > .dv-view-container > .dv-view:not(:first-child)::before { background-color: var(--dv-separator-border) !important; }
+.split-pane { position: relative; display: flex; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0; overflow: hidden; }
+.drop-before { box-shadow: inset 0 2px 0 var(--vscode-focusBorder); }
+.drop-after { box-shadow: inset 0 -2px 0 var(--vscode-focusBorder); }
+.dragging { opacity: .5; }

@@ -1,14 +1,17 @@
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { ctx } from './ctx';
 import { git, GitError, gitOk, gitTry, output } from './git';
-import { escapeBre, parseRefs, parseStashList, REF_FORMAT, RefInfo, repoFromUrl, StashEntry } from './parse';
-import { repoName, RepoTreeNode } from './repos';
+import { escapeBre, parseRefs, parseStashList, parseStatus, REF_FORMAT, RefInfo, repoFromUrl, StashEntry } from './parse';
+import { repoName, RepoTreeNode, samePath } from './repos';
+import * as prompt from './prompt';
 import { nameStatus, openChanges, short } from './uris';
 import { withIndexLockRetry } from './indexLockRetry';
+import { presentBranches, remoteShort } from './branchList';
 import { applyPushPreparation, planPushPreparation } from './pushPreparation';
-import { showCheckoutConflict } from './checkoutConflict';
+import { checkoutConflictPaths, showCheckoutConflict } from './checkoutConflict';
 
 export type RefKind = RefInfo['kind'] | 'rev';
 
@@ -73,6 +76,22 @@ export async function run(repo: string, args: string[], opts: RunOpts = {}): Pro
 
 export async function currentBranch(repo: string): Promise<string | undefined> {
   return (await gitTry(repo, ['symbolic-ref', '--short', '-q', 'HEAD']))?.trim() || undefined;
+}
+
+/** Branch name the UI shows, including a detached HEAD that sits on one branch tip. */
+export async function displayedBranch(repo: string): Promise<{ name?: string; detached: boolean; upstream?: string }> {
+  const symbolic = await currentBranch(repo);
+  const head = (await gitTry(repo, ['rev-parse', 'HEAD']))?.trim() ?? '';
+  if (!head) return { detached: !symbolic };
+  const all = await refs(repo);
+  const presented = presentBranches(
+    head,
+    symbolic,
+    all.filter(r => r.kind === 'local'),
+    all.filter(r => r.kind === 'remote')
+  );
+  const local = presented.local.find(r => r.name === presented.current);
+  return { name: presented.current, detached: presented.detached, upstream: local?.upstream };
 }
 
 export async function refs(repo: string): Promise<RefInfo[]> {
@@ -144,7 +163,7 @@ export async function toggleFavorite(repo: string, ref: RefArg): Promise<void> {
 
 // ---------- pickers ----------
 
-interface RefItem extends vscode.QuickPickItem {
+interface RefItem extends prompt.PromptItem {
   ref?: RefArg;
 }
 
@@ -161,7 +180,7 @@ export async function pickRef(
     const list = all.filter(r => r.kind === kind);
     if (!list.length) return;
     list.sort((a, b) => Number(fav.has(`${kind}:${b.name}`)) - Number(fav.has(`${kind}:${a.name}`)) || (kind === 'tag' ? b.date - a.date : a.name.localeCompare(b.name)));
-    items.push({ label, kind: vscode.QuickPickItemKind.Separator });
+    items.push({ label, separator: true });
     for (const r of list) {
       const star = fav.has(`${kind}:${r.name}`) ? '$(star-full) ' : '';
       items.push({
@@ -175,38 +194,20 @@ export async function pickRef(
   if (opts.remote) section('Remote', 'remote', 'cloud');
   if (opts.tags) section('Tags', 'tag', 'tag');
 
-  const qp = vscode.window.createQuickPick<RefItem>();
-  qp.title = title;
-  qp.placeholder = opts.custom ? 'Branch, tag or revision (type a hash or expression and press Enter)' : 'Select a branch';
-  qp.items = items;
-  qp.matchOnDescription = true;
-  return new Promise<RefArg | undefined>(resolve => {
-    let done = false;
-    qp.onDidAccept(async () => {
-      const sel = qp.selectedItems[0]?.ref;
-      if (sel) {
-        done = true;
-        resolve(sel);
-        qp.hide();
-        return;
-      }
-      const v = qp.value.trim();
-      if (opts.custom && v && (await gitOk(repo, ['rev-parse', '--verify', '--quiet', `${v}^{commit}`]))) {
-        done = true;
-        resolve({ kind: 'rev', name: v });
-        qp.hide();
-      }
-    });
-    qp.onDidHide(() => {
-      if (!done) resolve(undefined);
-      qp.dispose();
-    });
-    qp.show();
+  const placeHolder = opts.custom ? 'Branch, tag or revision (type a hash or expression and press Enter)' : 'Select a branch';
+  if (!opts.custom) return (await prompt.pick(items, { title, placeHolder, matchOnDescription: true }))?.ref;
+  const picked = await prompt.pickOrType(items, {
+    title,
+    placeHolder,
+    matchOnDescription: true,
+    accept: async v => (await gitOk(repo, ['rev-parse', '--verify', '--quiet', `${v}^{commit}`])) ? undefined : `"${v}" is not a branch, tag or commit.`
   });
+  if (!picked) return undefined;
+  return picked.item?.ref ?? { kind: 'rev', name: picked.text! };
 }
 
 async function branchNameInput(repo: string, title: string, value = ''): Promise<string | undefined> {
-  const name = await vscode.window.showInputBox({
+  const name = await prompt.input({
     title,
     prompt: 'Branch name',
     value,
@@ -232,8 +233,14 @@ async function switchSmart(repo: string, args: string[]): Promise<void> {
       showGitError(e);
       return;
     }
-    const c = await showCheckoutConflict(repo, args[args.length - 1], e.message);
-    if (c === 'stash') {
+    const changed = await gitTry(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=no']);
+    const changedPaths = parseStatus(changed ?? '').flatMap(entry => entry.oldPath ? [entry.path, entry.oldPath] : [entry.path]);
+    const target = args[args.length - 1];
+    const untracked = await untrackedBlockers(repo, target);
+    const c = await showCheckoutConflict(repo, target, e.message, changedPaths, untracked);
+    if (typeof c === 'object') {
+      await smartCheckout(repo, args, target, c.smart, [...new Set([...checkoutConflictPaths(e.message), ...changedPaths, ...untracked])], untracked);
+    } else if (c === 'stash') {
       if ((await run(repo, ['stash', 'push', '-u', '-m', 'Smart checkout'])) === undefined) return;
       const ok = (await run(repo, args)) !== undefined;
       const popped = await run(repo, ['stash', 'pop']);
@@ -246,13 +253,95 @@ async function switchSmart(repo: string, args: string[]): Promise<void> {
   }
 }
 
+/** Untracked files that the target commit contains; `git switch --discard-changes` refuses to overwrite them. */
+async function untrackedBlockers(repo: string, target: string): Promise<string[]> {
+  const commit = (await gitTry(repo, ['rev-parse', '--verify', '--quiet', `${target}^{commit}`]))?.trim();
+  if (!commit) return [];
+  const untracked = (await gitTry(repo, ['ls-files', '--others', '--exclude-standard', '-z']))?.split('\0').filter(Boolean) ?? [];
+  if (!untracked.length) return [];
+  const inTarget = new Set((await gitTry(repo, ['ls-tree', '-r', '-z', '--name-only', commit]))?.split('\0') ?? []);
+  return untracked.filter(file => inTarget.has(file));
+}
+
+/** Backs up the chosen files, force-switches, then writes them back: the target's versions are overwritten, nothing is merged. */
+async function smartCheckout(repo: string, args: string[], target: string, files: string[], changed: string[], untracked: string[]): Promise<void> {
+  const root = path.resolve(repo);
+  const inside = (file: string) => {
+    const abs = path.resolve(root, file);
+    const rel = path.relative(root, abs);
+    return rel && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.split(path.sep).includes('.git') ? abs : undefined;
+  };
+  const keep = new Set(files);
+  const lost = changed.filter(file => !keep.has(file));
+  if (lost.length) {
+    const ok = await vscode.window.showWarningMessage(`Smart Checkout discards ${lost.length} unchecked local change(s).`,
+      { modal: true, detail: lost.slice(0, 20).join('\n') + (lost.length > 20 ? `\n… and ${lost.length - 20} more` : '') }, 'Discard Unchecked and Checkout');
+    if (!ok) return;
+  }
+  const backup = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'gittool-smart-checkout-'));
+  const saved: { file: string; abs: string; copy: string; exists: boolean; keep: boolean }[] = [];
+  const skipped: string[] = [];
+  // Untracked blockers are deleted before switching; back them up so a failed switch loses nothing.
+  for (const file of new Set([...files, ...untracked])) {
+    const abs = inside(file);
+    if (!abs) { skipped.push(file); continue; }
+    const copy = path.join(backup, String(saved.length));
+    try {
+      const stat = await fs.promises.lstat(abs);
+      if (!stat.isFile()) { skipped.push(file); continue; }
+      await fs.promises.copyFile(abs, copy);
+      saved.push({ file, abs, copy, exists: true, keep: keep.has(file) });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      saved.push({ file, abs, copy, exists: false, keep: keep.has(file) });
+    }
+  }
+  const restore = async (all: boolean) => {
+    for (const item of saved) {
+      if (!all && !item.keep) continue;
+      if (item.exists) {
+        await fs.promises.mkdir(path.dirname(item.abs), { recursive: true });
+        await fs.promises.copyFile(item.copy, item.abs);
+      } else if (item.keep) await fs.promises.rm(item.abs, { force: true });
+    }
+  };
+  let switched = false;
+  try {
+    for (const file of untracked) {
+      const abs = inside(file);
+      if (abs) await fs.promises.rm(abs, { force: true });
+    }
+    await run(repo, [...args, '--discard-changes'], { throwErrors: true, title: `Smart Checkout ${target}` });
+    switched = true;
+  } catch (err) {
+    showGitError(err);
+  }
+  try {
+    await restore(!switched);
+  } catch (err) {
+    void vscode.window.showErrorMessage(`Smart Checkout could not write back all files: ${err instanceof Error ? err.message : String(err)}. Your copies are kept in ${backup}`);
+    return;
+  } finally {
+    ctx.repos.changed(repo);
+  }
+  await fs.promises.rm(backup, { recursive: true, force: true });
+  if (skipped.length) void vscode.window.showWarningMessage(`Smart Checkout skipped ${skipped.length} entr${skipped.length === 1 ? 'y' : 'ies'} that are not regular files: ${skipped.join(', ')}`);
+  if (switched) vscode.window.setStatusBarMessage(`Smart Checkout: ${target} with ${saved.filter(item => item.keep).length} file(s) carried over`, 5000);
+}
+
 export async function checkout(repo: string, ref: RefArg): Promise<void> {
   if (ref.kind === 'remote') {
     const { branch } = remoteOf(ref.name, await remotes(repo));
     if (await gitOk(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])) await switchSmart(repo, ['switch', branch]);
     else await switchSmart(repo, ['switch', '--track', ref.name]);
   } else if (ref.kind === 'local') {
-    await switchSmart(repo, ['switch', ref.name]);
+    if (await gitOk(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${ref.name}`])) await switchSmart(repo, ['switch', ref.name]);
+    else {
+      const upstream = (await refs(repo)).find(r => r.kind === 'remote' && remoteShort(r.name)?.branch === ref.name && r.name.startsWith('origin/'))
+        ?? (await refs(repo)).find(r => r.kind === 'remote' && remoteShort(r.name)?.branch === ref.name);
+      if (!upstream) return void vscode.window.showErrorMessage(`Branch "${ref.name}" does not exist.`);
+      await switchSmart(repo, ['switch', '--track', upstream.name]);
+    }
   } else {
     const c = await vscode.window.showWarningMessage(`Checkout ${short(ref.name)}? HEAD will be detached.`, { modal: true }, 'Checkout');
     if (c) await switchSmart(repo, ['switch', '--detach', ref.name]);
@@ -297,19 +386,19 @@ export async function deleteRef(repo: string, ref: RefArg): Promise<void> {
 
 export async function merge(repo: string, ref?: string): Promise<void> {
   if (await gitPathExists(repo, 'MERGE_HEAD')) {
-    const c = await vscode.window.showQuickPick(['Continue Merge (commit)', 'Abort Merge'], { title: 'A merge is in progress' });
+    const c = await prompt.pick(['Continue Merge (commit)', 'Abort Merge'], { title: 'A merge is in progress' });
     if (c === 'Abort Merge') await run(repo, ['merge', '--abort']);
     else if (c) await run(repo, ['commit', '--no-edit']);
     return;
   }
   if (await gitPathExists(repo, 'CHERRY_PICK_HEAD')) {
-    const c = await vscode.window.showQuickPick(['Continue Cherry-Pick', 'Abort Cherry-Pick'], { title: 'A cherry-pick is in progress' });
+    const c = await prompt.pick(['Continue Cherry-Pick', 'Abort Cherry-Pick'], { title: 'A cherry-pick is in progress' });
     if (c) await run(repo, ['cherry-pick', c.startsWith('Abort') ? '--abort' : '--continue']);
     return;
   }
   const target = ref ?? (await pickRef(repo, `Merge into ${(await currentBranch(repo)) ?? 'HEAD'}`, { local: true, remote: true, tags: true, custom: true }))?.name;
   if (!target) return;
-  const mode = await vscode.window.showQuickPick(
+  const mode = await prompt.pick(
     [
       { label: 'Merge', args: [] as string[], description: 'fast-forward when possible' },
       { label: 'Merge --no-ff', args: ['--no-ff'], description: 'always create a merge commit' },
@@ -324,7 +413,7 @@ export async function merge(repo: string, ref?: string): Promise<void> {
 
 export async function rebase(repo: string, onto?: string): Promise<void> {
   if ((await gitPathExists(repo, 'rebase-merge')) || (await gitPathExists(repo, 'rebase-apply'))) {
-    const c = await vscode.window.showQuickPick(['Continue Rebase', 'Skip Commit', 'Abort Rebase'], { title: 'A rebase is in progress' });
+    const c = await prompt.pick(['Continue Rebase', 'Skip Commit', 'Abort Rebase'], { title: 'A rebase is in progress' });
     if (c) await run(repo, ['rebase', c.startsWith('Continue') ? '--continue' : c.startsWith('Skip') ? '--skip' : '--abort']);
     return;
   }
@@ -381,10 +470,28 @@ export async function push(repo: string, branch?: string, force = false, confirm
   }
   let b = branch ?? (await currentBranch(repo));
   if (!b) {
+    const shown = await displayedBranch(repo);
+    if (shown.name && shown.detached) {
+      const local = await gitOk(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${shown.name}`]);
+      if (!local) {
+        const upstream = shown.upstream ? remoteShort(shown.upstream) : undefined;
+        const names = await remotes(repo);
+        if (!names.length) { if (!confirm) throw new Error(`${repoName(repo)}: no remote configured.`); return void vscode.window.showErrorMessage('The repository has no remotes. Use Manage Remotes first.'); }
+        const remote = upstream?.remote && names.includes(upstream.remote) ? upstream.remote : names[0];
+        const target = upstream?.branch ?? shown.name;
+        if ((await run(repo, ['push', remote, `HEAD:refs/heads/${target}`], { notify, throwErrors: !confirm, title: `Pushing ${target} (${repoName(repo)})` })) !== undefined) {
+          vscode.window.setStatusBarMessage(`Pushed ${target}`, 4000);
+        }
+        return;
+      }
+      b = shown.name;
+    }
+  }
+  if (!b) {
     const root = knownTree?.find(node => !node.parent);
     const preferredBranch = root && root.repo !== repo ? await currentBranch(root.repo) : undefined;
     const plans = await planPushPreparation([{ repo, preferredBranch }], git,
-      async (_, branches) => vscode.window.showQuickPick(branches, { title: `Choose a destination branch for ${repoName(repo)}` }));
+      async (_, branches) => prompt.pick(branches, { title: `Choose a destination branch for ${repoName(repo)}` }));
     await applyPushPreparation(plans, (cwd, args) => git(cwd, args, { log: true }));
     b = await currentBranch(repo);
     // A clean detached commit that is already published needs no push.
@@ -398,7 +505,7 @@ export async function push(repo: string, branch?: string, force = false, confirm
   let target: string;
   if (up) ({ remote, branch: target } = remoteOf(up, names));
   else {
-    const r = names.length === 1 ? names[0] : await vscode.window.showQuickPick(names, { title: `Push ${b} to remote` });
+    const r = names.length === 1 ? names[0] : await prompt.pick(names, { title: `Push ${b} to remote` });
     if (!r) return;
     remote = r;
     target = b;
@@ -424,6 +531,39 @@ export async function push(repo: string, branch?: string, force = false, confirm
   if ((await run(repo, args, { notify, throwErrors: !confirm, title: `Pushing ${b} (${repoName(repo)})` })) !== undefined) vscode.window.setStatusBarMessage(`Pushed ${b}`, 4000);
 }
 
+function descendantsOf(tree: RepoTreeNode[], repo: string): RepoTreeNode[] {
+  const parentOf = new Map(tree.map(node => [node.repo, node.parent]));
+  const inside = (node: RepoTreeNode): boolean => {
+    let parent = node.parent;
+    const seen = new Set<string>();
+    while (parent && !seen.has(parent)) {
+      if (samePath(parent, repo)) return true;
+      seen.add(parent);
+      parent = parentOf.get(parent);
+    }
+    return false;
+  };
+  return tree.filter(inside).sort((a, b) => b.repo.length - a.repo.length);
+}
+
+async function pullOne(repo: string, mode: string): Promise<string | undefined> {
+  const symbolic = await currentBranch(repo);
+  if (symbolic) {
+    const result = await run(repo, ['pull', mode], { notify: true, throwErrors: true, title: `Pulling ${repoName(repo)}` });
+    return result === undefined ? `${repoName(repo)}: pull failed` : undefined;
+  }
+  const shown = await displayedBranch(repo);
+  if (!shown.name) return `${repoName(repo)}: detached HEAD is not on a branch tip`;
+  const upstream = shown.upstream ? remoteShort(shown.upstream) : undefined;
+  if (!upstream) return `${repoName(repo)}: ${shown.name} has no upstream`;
+  const local = await gitOk(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${shown.name}`]);
+  const fetchRef = local ? `${upstream.branch}:${shown.name}` : upstream.branch;
+  await run(repo, ['fetch', upstream.remote, fetchRef], { notify: true, throwErrors: true, title: `Fetching ${shown.name} (${repoName(repo)})` });
+  const onto = local ? shown.name : shown.upstream!;
+  await run(repo, ['merge', '--ff-only', onto], { notify: true, throwErrors: true, title: `Fast-forwarding ${shown.name} (${repoName(repo)})` });
+  return undefined;
+}
+
 export async function pull(repo: string): Promise<void> {
   const last = ctx.ext.globalState.get<string>('vscgit.pullMode') ?? '--no-rebase';
   const modes = [
@@ -431,10 +571,24 @@ export async function pull(repo: string): Promise<void> {
     { label: 'Rebase', description: 'git pull --rebase', arg: '--rebase' },
     { label: 'Fast-forward only', description: 'git pull --ff-only', arg: '--ff-only' }
   ].sort((a, b) => Number(b.arg === last) - Number(a.arg === last));
-  const m = await vscode.window.showQuickPick(modes, { title: `Pull into ${(await currentBranch(repo)) ?? 'HEAD'} (${repoName(repo)})` });
+  const shown = await displayedBranch(repo);
+  const m = await prompt.pick(modes, { title: `Pull into ${shown.name ?? 'HEAD'} (${repoName(repo)})` });
   if (!m) return;
   await ctx.ext.globalState.update('vscgit.pullMode', m.arg);
-  if ((await run(repo, ['pull', m.arg], { notify: true, title: 'Pulling' })) !== undefined) vscode.window.setStatusBarMessage('Pulled', 4000);
+  const tree = await ctx.repos.treeOf(repo).catch(() => [{ repo }]);
+  const targets = [...descendantsOf(tree, repo).map(node => node.repo), repo];
+  const errors: string[] = [];
+  for (const target of targets) {
+    try {
+      const error = await pullOne(target, m.arg);
+      if (error) errors.push(error);
+    } catch (e) {
+      errors.push(`${repoName(target)}: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`);
+    }
+  }
+  if (errors.length) void vscode.window.showErrorMessage(`Pull finished with ${errors.length} problem(s).`, 'Show Output').then(choice => { if (choice) output().show(); });
+  else vscode.window.setStatusBarMessage(targets.length > 1 ? `Pulled ${targets.length} repositories` : 'Pulled', 4000);
+  if (errors.length) output().appendLine(errors.join('\n'));
 }
 
 export async function fetch(repo: string): Promise<void> {
@@ -446,13 +600,13 @@ export async function fetch(repo: string): Promise<void> {
 // ---------- tags / reset ----------
 
 export async function newTag(repo: string, at?: string): Promise<void> {
-  const name = (await vscode.window.showInputBox({
+  const name = (await prompt.input({
     title: at ? `New Tag on ${short(at)}` : 'New Tag on HEAD',
     prompt: 'Tag name',
     validateInput: async v => (v.trim() && (await gitOk(repo, ['check-ref-format', `refs/tags/${v.trim()}`])) ? undefined : 'Invalid tag name')
   }))?.trim();
   if (!name) return;
-  const msg = await vscode.window.showInputBox({ title: `Tag ${name}`, prompt: 'Message (leave empty for a lightweight tag)' });
+  const msg = await prompt.input({ title: `Tag ${name}`, prompt: 'Message (leave empty for a lightweight tag)' });
   if (msg === undefined) return;
   const args = msg.trim() ? ['tag', '-a', name, '-m', msg] : ['tag', name];
   if (at) args.push(at);
@@ -462,9 +616,9 @@ export async function newTag(repo: string, at?: string): Promise<void> {
 }
 
 export async function resetHead(repo: string, to?: string): Promise<void> {
-  const target = to ?? (await vscode.window.showInputBox({ title: 'Reset HEAD', prompt: 'Reset current branch to', value: 'HEAD' }))?.trim();
+  const target = to ?? (await prompt.input({ title: 'Reset HEAD', prompt: 'Reset current branch to', value: 'HEAD' }))?.trim();
   if (!target) return;
-  const mode = await vscode.window.showQuickPick(
+  const mode = await prompt.pick(
     [
       { label: 'Mixed', arg: '--mixed', description: 'keep changes in the working tree, unstage them' },
       { label: 'Soft', arg: '--soft', description: 'keep changes staged' },
@@ -488,9 +642,9 @@ export async function stashList(repo: string): Promise<StashEntry[]> {
 }
 
 export async function stash(repo: string, paths?: string[]): Promise<void> {
-  const msg = await vscode.window.showInputBox({ title: 'Stash Changes', prompt: 'Message', placeHolder: paths?.length ? paths.join(', ') : 'WIP' });
+  const msg = await prompt.input({ title: 'Stash Changes', prompt: 'Message', placeHolder: paths?.length ? paths.join(', ') : 'WIP' });
   if (msg === undefined) return;
-  const opt = await vscode.window.showQuickPick(
+  const opt = await prompt.pick(
     [
       { label: 'Stash', args: [] as string[] },
       { label: 'Stash including untracked files', args: ['--include-untracked'] },
@@ -520,12 +674,12 @@ export async function stashDrop(repo: string, ref: string): Promise<void> {
 export async function unstash(repo: string): Promise<void> {
   const list = await stashList(repo);
   if (!list.length) return void vscode.window.showInformationMessage('There are no stashes.');
-  const s = await vscode.window.showQuickPick(
+  const s = await prompt.pick(
     list.map(e => ({ label: e.ref, description: e.message, detail: new Date(e.date * 1000).toLocaleString(), e })),
     { title: 'Unstash Changes', matchOnDescription: true }
   );
   if (!s) return;
-  const a = await vscode.window.showQuickPick(['Apply', 'Pop', 'Pop and restore index', 'Create branch from stash...', 'Drop'], { title: s.e.ref });
+  const a = await prompt.pick(['Apply', 'Pop', 'Pop and restore index', 'Create branch from stash...', 'Drop'], { title: s.e.ref });
   if (a === 'Apply') await stashApply(repo, s.e.ref, false);
   else if (a === 'Pop') await stashApply(repo, s.e.ref, true);
   else if (a === 'Pop and restore index') await stashApply(repo, s.e.ref, true, true);
@@ -545,24 +699,24 @@ export async function manageRemotes(repo: string): Promise<void> {
     const m = /^(\S+)\s+(\S+)\s+\(fetch\)/.exec(l);
     if (m) list.set(m[1], m[2]);
   }
-  const items: (vscode.QuickPickItem & { remote?: string })[] = [...list].map(([n, u]) => ({ label: `$(cloud) ${n}`, description: u, remote: n }));
-  items.push({ label: '$(add) Add Remote...' });
-  const s = await vscode.window.showQuickPick(items, { title: `Remotes of ${repoName(repo)}` });
+  const items: (prompt.PromptItem & { remote?: string })[] = [...list].map(([n, u]) => ({ label: n, description: u, remote: n }));
+  items.push({ label: '+ Add Remote...' });
+  const s = await prompt.pick(items, { title: `Remotes of ${repoName(repo)}` });
   if (!s) return;
   if (!s.remote) {
-    const name = (await vscode.window.showInputBox({ title: 'Add Remote', prompt: 'Name', value: list.size ? '' : 'origin' }))?.trim();
+    const name = (await prompt.input({ title: 'Add Remote', prompt: 'Name', value: list.size ? '' : 'origin' }))?.trim();
     if (!name) return;
-    const url = (await vscode.window.showInputBox({ title: `Add Remote ${name}`, prompt: 'URL' }))?.trim();
+    const url = (await prompt.input({ title: `Add Remote ${name}`, prompt: 'URL' }))?.trim();
     if (url) await run(repo, ['remote', 'add', name, url]);
     return;
   }
   const r = s.remote;
-  const a = await vscode.window.showQuickPick(['Change URL...', 'Rename...', 'Copy URL', 'Remove'], { title: r });
+  const a = await prompt.pick(['Change URL...', 'Rename...', 'Copy URL', 'Remove'], { title: r });
   if (a === 'Change URL...') {
-    const url = (await vscode.window.showInputBox({ title: `URL of ${r}`, value: list.get(r) }))?.trim();
+    const url = (await prompt.input({ title: `URL of ${r}`, value: list.get(r) }))?.trim();
     if (url) await run(repo, ['remote', 'set-url', r, url]);
   } else if (a === 'Rename...') {
-    const n = (await vscode.window.showInputBox({ title: `Rename ${r}`, value: r }))?.trim();
+    const n = (await prompt.input({ title: `Rename ${r}`, value: r }))?.trim();
     if (n && n !== r) await run(repo, ['remote', 'rename', r, n]);
   } else if (a === 'Copy URL') {
     await vscode.env.clipboard.writeText(list.get(r) ?? '');
@@ -573,7 +727,7 @@ export async function manageRemotes(repo: string): Promise<void> {
 }
 
 export async function clone(): Promise<void> {
-  const url = (await vscode.window.showInputBox({ title: 'Clone Repository', prompt: 'Repository URL', ignoreFocusOut: true }))?.trim();
+  const url = (await prompt.input({ title: 'Clone Repository', prompt: 'Repository URL' }))?.trim();
   if (!url) return;
   const parent = await vscode.window.showOpenDialog({
     canSelectFolders: true,
@@ -582,7 +736,7 @@ export async function clone(): Promise<void> {
     defaultUri: vscode.workspace.workspaceFolders?.[0]?.uri
   });
   if (!parent?.length) return;
-  const name = (await vscode.window.showInputBox({ title: 'Directory name', value: repoFromUrl(url) }))?.trim();
+  const name = (await prompt.input({ title: 'Directory name', value: repoFromUrl(url) }))?.trim();
   if (!name) return;
   const dest = path.join(parent[0].fsPath, name);
   if (fs.existsSync(dest)) return void vscode.window.showErrorMessage(`${dest} already exists.`);
@@ -643,7 +797,7 @@ export async function undoCommit(repo: string): Promise<void> {
 export async function editHeadMessage(repo: string): Promise<void> {
   const msg = await git(repo, ['log', '-1', '--format=%B']);
   const [subject, ...rest] = msg.replace(/\s+$/, '').split('\n');
-  const s = await vscode.window.showInputBox({ title: 'Edit Commit Message', value: subject });
+  const s = await prompt.input({ title: 'Edit Commit Message', value: subject });
   if (s === undefined || !s.trim()) return;
   await run(repo, ['commit', '--amend', '--only', '-m', [s, ...rest].join('\n')]);
 }
@@ -694,40 +848,23 @@ export async function branchAction(repo: string, action: BranchAction, ref: RefA
 export async function branchesPopup(repo: string): Promise<void> {
   const cur = await currentBranch(repo);
   const NEW = { kind: 'rev', name: '\0new' } as RefArg;
-  const qp = vscode.window.createQuickPick<RefItem>();
   const all = await refs(repo);
   const fav = favorites(repo);
   const items: RefItem[] = [
     { label: '$(add) New Branch...', ref: NEW },
-    { label: '$(tag) Checkout Tag or Revision...', ref: { kind: 'rev', name: '\0rev' } }
+    { label: 'Checkout Tag or Revision...', ref: { kind: 'rev', name: '\0rev' } }
   ];
   for (const [label, kind] of [['Local', 'local'], ['Remote', 'remote']] as const) {
     const list = all.filter(r => r.kind === kind)
       .sort((a, b) => Number(fav.has(`${kind}:${b.name}`)) - Number(fav.has(`${kind}:${a.name}`)) || a.name.localeCompare(b.name));
     if (!list.length) continue;
-    items.push({ label, kind: vscode.QuickPickItemKind.Separator });
+    items.push({ label, separator: true });
     for (const r of list) {
       const icon = kind === 'local' && r.name === cur ? 'check' : fav.has(`${kind}:${r.name}`) ? 'star-full' : 'git-branch';
       items.push({ label: `$(${icon}) ${r.name}`, description: [r.track, r.upstream].filter(Boolean).join(' '), ref: { kind, name: r.name } });
     }
   }
-  qp.title = `Branches of ${repoName(repo)} \u2014 current: ${cur ?? 'detached HEAD'}`;
-  qp.placeholder = 'Search branches';
-  qp.items = items;
-  qp.matchOnDescription = true;
-  const picked = await new Promise<RefArg | undefined>(resolve => {
-    let done = false;
-    qp.onDidAccept(() => {
-      done = true;
-      resolve(qp.selectedItems[0]?.ref);
-      qp.hide();
-    });
-    qp.onDidHide(() => {
-      if (!done) resolve(undefined);
-      qp.dispose();
-    });
-    qp.show();
-  });
+  const picked = (await prompt.pick(items, { title: `Branches of ${repoName(repo)} \u2014 current: ${cur ?? 'detached HEAD'}`, placeHolder: 'Search branches', matchOnDescription: true }))?.ref;
   if (!picked) return;
   if (picked.name === '\0new') return newBranch(repo);
   if (picked.name === '\0rev') {
@@ -747,6 +884,6 @@ export async function branchesPopup(repo: string): Promise<void> {
   if (picked.kind === 'local') acts.push({ label: 'Push...', a: 'push' }, { label: 'Rename...', a: 'rename' });
   if (!isCur) acts.push({ label: 'Delete', a: 'delete' });
   acts.push({ label: fav.has(`${picked.kind}:${picked.name}`) ? 'Unmark as Favorite' : 'Mark as Favorite', a: 'favorite' });
-  const act = await vscode.window.showQuickPick(acts, { title: picked.name });
+  const act = await prompt.pick(acts, { title: picked.name });
   if (act) await branchAction(repo, act.a, picked);
 }

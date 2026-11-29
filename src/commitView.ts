@@ -6,15 +6,45 @@ import { git, gitTry } from './git';
 import { addIgnoreEntries } from './ignore';
 import { webviewHtml } from './html';
 import * as ops from './ops';
+import * as prompt from './prompt';
 import { FileChange, groupStatus, parseNameStatus, parseStatus, StatusGroups, StashEntry } from './parse';
 import { repoName, samePath, RepoTreeNode } from './repos';
 import { pathspec, rollback } from './resourceCommands';
 import { dependencyOrder } from './targetGrouping';
 import { applyPushPreparation, planPushPreparation } from './pushPreparation';
 import { mapBounded } from './asyncCache';
-import { diffFile, EMPTY, existsAt, INDEX, openChanges, openDiff, revUri, workUri } from './uris';
+import { diffFile, EMPTY, existsAt, INDEX, openChanges, openDiff, openWorkingFile, revUri, workUri } from './uris';
 
 export type Group = 'staged' | 'unstaged' | 'untracked' | 'conflicts';
+
+/** Files the user checked in one repository, split by the list they were checked in. */
+interface RepoSelection { staged: Set<string>; changes: Set<string> }
+
+export interface CommitPlan {
+  /** Checked unstaged/untracked paths to add before committing. */
+  stage: string[];
+  /** Every path that ends up in the commit. */
+  files: string[];
+  /** Set when unchecked files are staged: commit only these paths (git commit --only) and leave the rest staged. */
+  only?: string[];
+  blocker?: string;
+}
+
+/** Decides how to commit exactly the checked files of one repository without touching unchecked ones. */
+export function commitPlan(groups: StatusGroups, checked: { staged: Set<string>; changes: Set<string> }, restage: string[] = []): CommitPlan {
+  if (groups.conflicts.length) return { stage: [], files: [], blocker: 'resolve its merge conflicts first' };
+  const changed = new Set([...groups.unstaged, ...groups.untracked].map(f => f.path));
+  const stage = new Set([...checked.changes].filter(p => changed.has(p)));
+  for (const p of restage) if (checked.staged.has(p) || checked.changes.has(p)) stage.add(p);
+  const staged = groups.staged.filter(f => checked.staged.has(f.path));
+  const files = [...new Set([...stage, ...staged.map(f => f.path)])];
+  const uncheckedStaged = groups.staged.filter(f => !checked.staged.has(f.path) && !stage.has(f.path));
+  if (!uncheckedStaged.length) return { stage: [...stage], files };
+  // --only commits the working-tree content, so a checked staged file must not hide unchecked unstaged edits.
+  const partial = staged.find(f => !stage.has(f.path) && groups.unstaged.some(u => u.path === f.path));
+  if (partial) return { stage: [], files: [], blocker: `${partial.path} also has unchecked unstaged changes. Check them too, or uncheck the other staged files` };
+  return { stage: [...stage], files, only: [...new Set([...files, ...staged.flatMap(f => f.oldPath ? [f.oldPath] : [])])] };
+}
 
 export async function stagePaths(repo: string, paths: string[]): Promise<void> {
   const ps = pathspec(paths);
@@ -32,7 +62,7 @@ export async function unstagePaths(repo: string, paths: string[]): Promise<void>
 export async function openChangeDiff(repo: string, group: Group, f: FileChange): Promise<void> {
   const name = path.basename(f.path);
   if (group === 'untracked' || group === 'conflicts') {
-    await vscode.window.showTextDocument(workUri(repo, f.path), { preview: true });
+    await openWorkingFile(repo, f.path, { preview: true });
     return;
   }
   if (group === 'staged') {
@@ -104,8 +134,6 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
   private groups: StatusGroups = { staged: [], unstaged: [], untracked: [], conflicts: [] };
   private groupsByRepo = new Map<string, StatusGroups>();
   private repoTree: RepoTreeNode[] = [];
-  private checkedRepos = new Set<string>();
-  private checkedInitialized = false;
   private readonly disposables: vscode.Disposable[] = [];
   private seq = 0;
   private refreshing = false;
@@ -116,7 +144,7 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
   private lastStatus = '';
   private statusLoadedAt = new Map<string, number>();
   private statusCache = new Map<string, RepoTreeNode & StatusGroups & {
-    repoName: string; branch?: string; state: string; stashes: StashEntry[]; childPaths: string[]; checked: boolean; sync: SyncState;
+    repoName: string; branch?: string; state: string; stashes: StashEntry[]; childPaths: string[]; sync: SyncState;
   }>();
 
   constructor() {
@@ -142,11 +170,12 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
     this.repo = ctx.repos.current;
     view.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(ctx.ext.extensionUri, 'media')] };
     view.webview.onDidReceiveMessage(m => this.onMessage(m).catch(ops.showGitError), undefined, this.disposables);
+    const host = prompt.registerPromptHost(view.webview, { visible: () => view.visible, reveal: () => vscode.commands.executeCommand('vscgit.commit.focus'), isDefault: true });
     view.webview.html = webviewHtml(view.webview, ctx.ext.extensionUri, 'commit');
     view.onDidChangeVisibility(() => {
       if (view.visible) void this.refresh();
     }, undefined, this.disposables);
-    view.onDidDispose(() => (this.view = undefined));
+    view.onDidDispose(() => { host.dispose(); this.view = undefined; });
   }
 
   async focus(): Promise<void> {
@@ -208,7 +237,7 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
       const initial = groupStatus(parseStatus(await git(repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=dirty'])));
       const branch = await ops.currentBranch(repo);
       this.groupsByRepo.set(repo.toLowerCase(), initial);
-      this.postStatus({ type: 'status', repo, repoName: repoName(repo), branch, ...initial, repositories: [{ repo, repoName: repoName(repo), branch, checked: true, ...initial }] });
+      this.postStatus({ type: 'status', repo, repoName: repoName(repo), branch, ...initial, repositoryOptions: ctx.repos.all.map(repo => ({ repo, repoName: repoName(repo) })), repositories: [{ repo, repoName: repoName(repo), branch, ...initial }] });
     }
     const tree = await ctx.repos.treeOf(repo);
     const missing = await ctx.repos.missingSubmodules(repo);
@@ -230,7 +259,7 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
         metaFresh ? cached.sync : syncState(node.repo)
       ]);
       const groups = groupStatus(parseStatus(st));
-      const status = { ...node, repoName: repoName(node.repo), branch, state, stashes, sync, childPaths: tree.filter(child => samePath(child.parent ?? '', node.repo) && child.path).map(child => child.path!), checked: this.checkedRepos.has(node.repo.toLowerCase()), ...groups };
+      const status = { ...node, repoName: repoName(node.repo), branch, state, stashes, sync, childPaths: tree.filter(child => samePath(child.parent ?? '', node.repo) && child.path).map(child => child.path!), ...groups };
       this.statusCache.set(key, structuredClone(status));
       this.statusLoadedAt.set(key, Date.now());
       return status;
@@ -254,15 +283,12 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
       if (parent && !parent.unstaged.some(f => f.path === child.path)) parent.unstaged.push({ path: child.path, status: 'M' });
     }
     this.repoTree = tree;
-    if (!this.checkedInitialized) {
-      this.checkedRepos = new Set(tree.map(node => node.repo.toLowerCase()));
-      this.checkedInitialized = true;
-    }
-    for (const status of statuses) status.checked = this.checkedRepos.has(status.repo.toLowerCase());
     this.groupsByRepo = new Map(statuses.map(s => [s.repo.toLowerCase(), { staged: s.staged, unstaged: s.unstaged, untracked: s.untracked, conflicts: s.conflicts }]));
     this.groups = this.groupsByRepo.get(repo.toLowerCase()) ?? { staged: [], unstaged: [], untracked: [], conflicts: [] };
     const root = statuses[0] ?? { repo, repoName: repoName(repo), branch: undefined, state: '', stashes: [], ...this.groups };
-    this.postStatus({ type: 'status', rootRepo: root.repo, repositories: statuses, uninitialized: missing, checked: [...this.checkedRepos], repo, repoName: repoName(repo), branch: statuses.find(s => samePath(s.repo, repo))?.branch, state: statuses.find(s => samePath(s.repo, repo))?.state, ...this.groups, stashes: statuses.find(s => samePath(s.repo, repo))?.stashes ?? [] });
+    const repositoryOptions = [...new Map([...ctx.repos.all, ...statuses.map(s => s.repo)].map(repository => [repository.toLowerCase(), { repo: repository, repoName: repoName(repository) }])).values()]
+      .sort((a, b) => a.repoName.localeCompare(b.repoName));
+    this.postStatus({ type: 'status', rootRepo: root.repo, repositoryOptions, repositories: statuses, uninitialized: missing, repo, repoName: repoName(repo), branch: statuses.find(s => samePath(s.repo, repo))?.branch, state: statuses.find(s => samePath(s.repo, repo))?.state, ...this.groups, stashes: statuses.find(s => samePath(s.repo, repo))?.stashes ?? [] });
   }
 
   private async state(repo: string): Promise<string> {
@@ -303,39 +329,29 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
       return this.refresh();
     }
     if (m.type === 'saveUi') return void ctx.ext.globalState.update('vscgit.commitUi', m.opts);
-    if (m.type === 'setChecked') {
-      this.checkedRepos = new Set((m.repos ?? []).filter((r: unknown): r is string => typeof r === 'string').map((r: string) => r.toLowerCase()));
-      this.checkedInitialized = true;
-      return this.refresh();
-    }
     if (m.type === 'selectRepo') {
-      const r = await ctx.repos.pick();
-      if (r) ctx.repos.setCurrent(r);
+      // The empty-state link has no list to choose from, so it still uses the VS Code picker.
+      const selected = typeof m.repo === 'string' ? ctx.repos.all.find(repo => samePath(repo, m.repo)) : await ctx.repos.pick();
+      if (selected) ctx.repos.setCurrent(selected);
       return;
     }
     if (m.type === 'pushChecked') {
       if (this.batchRunning) return;
-      const selected = this.orderedCheckedRepos();
-      if (!selected.length) {
-        const message = 'No repositories selected. Check the repository checkbox before pushing.';
-        this.reportProgress(message);
-        void vscode.window.showWarningMessage(message);
-        return;
-      }
       this.batchRunning = true;
       const tree = [...this.repoTree];
       let result = 'Push stopped before completion.';
       try {
-        const ordered = await this.reposWithOutgoing(selected);
+        const ordered = await this.reposWithOutgoing(this.orderedNodes(tree.map(node => node.repo)));
         if (!ordered.length) {
-          result = 'Nothing to push in the checked repositories.';
-          void vscode.window.showInformationMessage('Nothing to push: every checked repository already matches its remote branch.');
+          result = 'Nothing to push.';
+          void vscode.window.showInformationMessage('Nothing to push: every repository already matches its remote branch.');
           return;
         }
-        if (m.force) {
+        if (m.force || ordered.length > 1) {
           const lines = ordered.map(node => `${repoName(node.repo)}: ${describeSync(node.sync)}`);
-          const ok = await vscode.window.showWarningMessage(`Force push ${ordered.length} repositor${ordered.length === 1 ? 'y' : 'ies'}?`,
-            { modal: true, detail: `The remote branches are overwritten with your local branches (git push --force).\n\n${lines.join('\n')}` }, 'Force Push');
+          const action = m.force ? 'Force Push' : 'Push';
+          const ok = await vscode.window.showWarningMessage(`${action} ${ordered.length} repositor${ordered.length === 1 ? 'y' : 'ies'}?`,
+            { modal: true, detail: `${m.force ? 'The remote branches are overwritten with your local branches (git push --force).\n\n' : ''}${lines.join('\n')}` }, action);
           if (!ok) return;
         }
         await this.preparePushBatch(ordered, tree);
@@ -356,21 +372,27 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
       return;
     }
     if (m.type === 'groupOperation') {
-      for (const node of this.orderedCheckedRepos()) {
-        const groups = this.groupsByRepo.get(node.repo.toLowerCase());
-        const files = groups?.[m.group as Group] ?? [];
-        if (!files.length) continue;
-        const paths = files.map(f => f.path);
-        if (m.operation === 'stage') await stagePaths(node.repo, paths);
-        else if (m.operation === 'unstage') await unstagePaths(node.repo, paths);
-        else if (m.operation === 'rollback') await rollback(node.repo, paths);
+      const selection = this.selection(m.files);
+      const repos = this.orderedNodes([...selection.keys()]);
+      const all = (repo: string) => { const s = selection.get(repo.toLowerCase())!; return [...new Set([...s.staged, ...s.changes])]; };
+      if (m.operation === 'rollback' && repos.length) {
+        const files = repos.flatMap(node => all(node.repo).map(p => `${repoName(node.repo)}: ${p}`));
+        const ok = await vscode.window.showWarningMessage(`Rollback ${files.length} checked file(s)? Local changes are discarded.`,
+          { modal: true, detail: files.slice(0, 20).join('\n') + (files.length > 20 ? `\n… and ${files.length - 20} more` : '') }, 'Rollback');
+        if (!ok) return;
+      }
+      for (const node of repos) {
+        const s = selection.get(node.repo.toLowerCase())!;
+        if (m.operation === 'stage' && s.changes.size) await stagePaths(node.repo, [...s.changes]);
+        else if (m.operation === 'unstage' && s.staged.size) await unstagePaths(node.repo, [...s.staged]);
+        else if (m.operation === 'rollback') await rollback(node.repo, all(node.repo));
+        else if (m.operation === 'shelve') await ops.stash(node.repo, all(node.repo));
       }
       return;
     }
     const repo = this.targetRepo(m.repo) ?? this.repo;
     if (!repo) return;
     const paths: string[] = m.paths ?? [];
-    if (['stage', 'unstage', 'stageAll', 'unstageAll', 'rollback', 'delete'].includes(m.type) && !this.checkedRepos.has(repo.toLowerCase())) return;
     const groups = this.groupsByRepo.get(repo.toLowerCase()) ?? { staged: [], unstaged: [], untracked: [], conflicts: [] };
     switch (m.type) {
       case 'refresh': this.statusCache.clear(); this.lastStatus = ''; return this.refresh();
@@ -386,7 +408,7 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
       case 'delete': return deleteUntracked(repo, paths);
       case 'diff': return openChangeDiff(repo, m.group, m.file);
       case 'open': {
-        await vscode.window.showTextDocument(workUri(repo, m.path), { preview: false });
+        await openWorkingFile(repo, m.path, { preview: false });
         return;
       }
       case 'update': return ops.pull(repo);
@@ -397,8 +419,7 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
         }
         return;
       case 'history': return this.pickMessage(repo);
-      case 'commit': return void this.commit(repo, String(m.message ?? ''), !!m.amend, !!m.push);
-      case 'commitChecked': return this.commitChecked(String(m.message ?? ''), !!m.amend, !!m.push);
+      case 'commitChecked': return this.commitChecked(String(m.message ?? ''), !!m.amend, !!m.push, m.files);
       case 'push': return ops.push(repo, undefined, false, false, false);
       case 'forcePush': return ops.push(repo, undefined, true, false, false);
       case 'stash':
@@ -423,9 +444,24 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
     return this.repoTree.find(r => samePath(r.repo, value))?.repo;
   }
 
-  private orderedCheckedRepos(): RepoTreeNode[] {
-    const order = dependencyOrder(this.repoTree, [...this.checkedRepos]);
+  private orderedNodes(repos: string[]): RepoTreeNode[] {
+    const order = dependencyOrder(this.repoTree, repos);
     return order.map(repo => this.repoTree.find(r => samePath(r.repo, repo))!).filter(Boolean);
+  }
+
+  /** Validates the webview's checked files: only known repositories and plain path strings are accepted. */
+  private selection(value: unknown): Map<string, RepoSelection> {
+    const result = new Map<string, RepoSelection>();
+    if (!Array.isArray(value)) return result;
+    for (const item of value) {
+      const repo = this.targetRepo(item?.repo);
+      if (!repo || !Array.isArray(item.paths)) continue;
+      const key = repo.toLowerCase();
+      const entry = result.get(key) ?? { staged: new Set<string>(), changes: new Set<string>() };
+      for (const p of item.paths) if (typeof p === 'string' && p) (item.group === 'staged' ? entry.staged : entry.changes).add(p);
+      if (entry.staged.size || entry.changes.size) result.set(key, entry);
+    }
+    return result;
   }
 
   /** Repositories whose HEAD has commits the remote branch does not (ahead or diverged after rewriting history). */
@@ -439,7 +475,7 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
     const root = tree.find(node => !node.parent);
     const preferredBranch = root ? await ops.currentBranch(root.repo) : undefined;
     const plans = await planPushPreparation(ordered.map(node => ({ repo: node.repo, preferredBranch })), git,
-      async (repo, branches) => vscode.window.showQuickPick(branches, {
+      async (repo, branches) => prompt.pick(branches, {
         title: `Choose the destination branch for detached work in ${repoName(repo)}`,
         placeHolder: 'Git Tool will verify that this branch can fast-forward without changing staged files.',
       }));
@@ -447,65 +483,47 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
     await applyPushPreparation(plans, (repo, args) => git(repo, args, { log: true }));
   }
 
-  private async commitChecked(message: string, amend: boolean, push: boolean): Promise<void> {
+  private async commitChecked(message: string, amend: boolean, push: boolean, files: unknown): Promise<void> {
     if (!message.trim()) return void vscode.window.showWarningMessage('Enter a commit message.');
     if (this.batchRunning) return;
-    const ordered = this.orderedCheckedRepos();
+    const selection = this.selection(files);
+    // Amend without checked files only rewrites the message of the current repository.
+    if (!selection.size && amend && this.repo) selection.set(this.repo.toLowerCase(), { staged: new Set(), changes: new Set() });
+    const ordered = this.orderedNodes([...selection.keys()]);
     if (!ordered.length) {
-      const message = 'No repositories selected. Check the repository checkbox before committing or pushing.';
-      this.reportProgress(message);
-      void vscode.window.showWarningMessage(message);
+      const text = 'No files checked. Check the files you want to commit.';
+      this.reportProgress(text);
+      void vscode.window.showWarningMessage(text);
       return;
     }
     this.batchRunning = true;
     let result = 'Batch stopped before completion. Review the Git error or warning.';
     try {
-    const tree = [...this.repoTree];
-    if (push) await this.preparePushBatch(ordered, tree);
-    const selected = new Set(ordered.map(node => node.repo.toLowerCase()));
-    for (const node of ordered) {
-      for (const child of this.repoTree.filter(candidate => samePath(candidate.parent ?? '', node.repo))) {
-        if (!selected.has(child.repo.toLowerCase()) && await this.parentNeedsChild(node.repo, child.repo, child.path)) {
-          return void vscode.window.showWarningMessage(`Cannot process ${repoName(node.repo)}: check its submodule ${child.path || repoName(child.repo)} first.`);
+      const tree = [...this.repoTree];
+      if (push) await this.preparePushBatch(ordered, tree);
+      const selectedRepos = new Set(ordered.map(node => node.repo.toLowerCase()));
+      // Plan every repository before the first write so a blocker never leaves a half-finished batch.
+      const plans = await mapBounded(ordered, 4, async node => {
+        const groups = groupStatus(parseStatus(await git(node.repo, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=dirty'])));
+        // A checked submodule commits first and moves the gitlink, so its pointer is re-staged at the parent's turn.
+        const restage = tree.filter(child => samePath(child.parent ?? '', node.repo) && child.path && selectedRepos.has(child.repo.toLowerCase())).map(child => child.path!);
+        return { node, ...commitPlan(groups, selection.get(node.repo.toLowerCase())!, restage) };
+      });
+      const blocked = plans.find(plan => plan.blocker);
+      if (blocked) return void vscode.window.showWarningMessage(`Cannot commit ${repoName(blocked.node.repo)}: ${blocked.blocker}.`);
+      for (const plan of plans) {
+        for (const child of tree.filter(candidate => samePath(candidate.parent ?? '', plan.node.repo) && candidate.path && plan.files.includes(candidate.path))) {
+          if (!selectedRepos.has(child.repo.toLowerCase()) && await this.parentNeedsChild(plan.node.repo, child.repo, child.path)) {
+            return void vscode.window.showWarningMessage(`Cannot commit ${repoName(plan.node.repo)}: its submodule ${child.path} has unpushed commits. Check files in ${child.path} too or push it first.`);
+          }
         }
       }
-    }
-    // Inspect repositories concurrently before the dependency-ordered writes.
-    // A single remaining file must not wait for serial branch/log/status calls
-    // across every already-clean sibling in the workspace.
-    const work = new Map(await mapBounded(ordered, 4, async node => {
-      const groups = groupStatus(parseStatus(await git(node.repo, ['status', '--porcelain=v1', '-z', '--untracked-files=no', '--ignore-submodules=dirty'])));
-      const outgoing = push && groups.staged.length === 0 && await this.hasOutgoing(node.repo);
-      return [node.repo.toLowerCase(), { groups, outgoing }] as const;
-    }));
-    for (const [index, node] of ordered.entries()) {
-      this.reportProgress(`${index + 1}/${ordered.length}: ${repoName(node.repo)} — checking staged changes`);
-      // A child commit changes the parent's gitlink. Before processing a
-      // checked parent, stage only those direct child gitlinks whose child
-      // repository was part of this explicit operation.
-      const checkedChildren = this.repoTree.filter(child =>
-        samePath(child.parent ?? '', node.repo) && selected.has(child.repo.toLowerCase()) && child.path
-      );
-      if (checkedChildren.length) await stagePaths(node.repo, checkedChildren.map(child => child.path!));
-
-      // Refresh the target repository after child work and gitlink staging;
-      // the initial status snapshot is intentionally not reused across the
-      // dependency sequence.
-      const groups = checkedChildren.length
-        ? groupStatus(parseStatus(await git(node.repo, ['status', '--porcelain=v1', '-z', '--untracked-files=no', '--ignore-submodules=dirty'])))
-        : work.get(node.repo.toLowerCase())!.groups;
-      this.groupsByRepo.set(node.repo.toLowerCase(), groups);
-      const hasChanges = groups.staged.length > 0;
-      const outgoing = !hasChanges && work.get(node.repo.toLowerCase())!.outgoing;
-      if (!hasChanges && !outgoing) continue;
-      if (groups?.conflicts.length) return void vscode.window.showWarningMessage(`Cannot commit ${repoName(node.repo)}: resolve its conflicts first.`);
-      if (hasChanges) {
-        if (!(await this.commit(node.repo, message, amend, push, tree))) return;
-      } else if (push) {
-        await ops.push(node.repo, undefined, false, false, false, tree);
+      for (const [index, plan] of plans.entries()) {
+        if (!plan.files.length && !amend) continue;
+        this.reportProgress(`${index + 1}/${plans.length}: ${repoName(plan.node.repo)} — committing ${plan.files.length} file(s)`);
+        if (!(await this.commitRepo(plan.node.repo, message, amend, plan, push, tree))) return;
       }
-    }
-    result = push ? 'Commit & Push completed.' : 'Commit batch completed.';
+      result = push ? 'Commit & Push completed.' : 'Commit batch completed.';
     } catch (error) {
       result = 'Commit batch failed. Review the Git error; completed operations were not rolled back.';
       throw error;
@@ -515,12 +533,6 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
       this.reportProgress(result);
       await this.refresh();
     }
-  }
-
-  private async hasOutgoing(repo: string): Promise<boolean> {
-    const outgoing = await gitTry(repo, ['rev-list', '--max-count=1', '@{upstream}..HEAD']);
-    if (outgoing !== undefined) return !!outgoing.trim();
-    return !!(await gitTry(repo, ['rev-list', '--max-count=1', 'HEAD', '--not', '--remotes']))?.trim();
   }
 
   private async parentNeedsChild(parent: string, child: string, childPath?: string): Promise<boolean> {
@@ -539,26 +551,29 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
     const recent = ((await gitTry(repo, ['log', '-n', '30', '--format=%B%x1e'])) ?? '').split('\x1e').map(s => s.trim()).filter(Boolean);
     const all = [...new Set([...saved, ...recent])];
     if (!all.length) return void vscode.window.showInformationMessage('No commit message history.');
-    const p = await vscode.window.showQuickPick(all.map(t => ({ label: t.split('\n')[0], detail: t.includes('\n') ? t.split('\n').slice(1).join(' ').trim() : undefined, t })), {
+    const p = await prompt.pick(all.map(t => ({ label: t.split('\n')[0], detail: t.includes('\n') ? t.split('\n').slice(1).join(' ').trim() : undefined, t })), {
       title: 'Commit Message History',
+      placeHolder: 'Type to filter messages',
       matchOnDetail: true
     });
     if (p) this.post({ type: 'setMessage', text: p.t });
   }
 
-  private async commit(repo: string, message: string, amend: boolean, push: boolean, knownTree?: RepoTreeNode[]): Promise<boolean> {
-    if (!message.trim()) { void vscode.window.showWarningMessage('Enter a commit message.'); return false; }
-    if (push && !knownTree) await this.preparePushBatch([{ repo }], this.repoTree);
-    const groups = this.groupsByRepo.get(repo.toLowerCase()) ?? { staged: [], unstaged: [], untracked: [], conflicts: [] };
-    if (groups.conflicts.length) { void vscode.window.showWarningMessage('Resolve the conflicts before committing.'); return false; }
+  private async commitRepo(repo: string, message: string, amend: boolean, plan: CommitPlan, push: boolean, tree: RepoTreeNode[]): Promise<boolean> {
+    if (plan.stage.length) await stagePaths(repo, plan.stage);
     const args = ['commit', '-m', message];
     if (amend) args.push('--amend');
-    if (!groups.staged.length && !amend) {
-      if (!groups.unstaged.length) { void vscode.window.showWarningMessage('Nothing to commit. Stage unversioned files first.'); return false; }
-      args.push('-a');
+    let input: string | undefined;
+    if (plan.only) {
+      args.push('--only');
+      if (plan.only.length) {
+        const ps = pathspec(plan.only);
+        args.push(...ps.args);
+        input = ps.input;
+      }
     }
     this.reportProgress(`Committing ${repoName(repo)}`);
-    const out = await ops.run(repo, args, { title: `${amend ? 'Amending' : 'Committing'} ${repoName(repo)}` });
+    const out = await ops.run(repo, args, { input, title: `${amend ? 'Amending' : 'Committing'} ${repoName(repo)}` });
     if (out === undefined) return false;
     const saved = ctx.ext.globalState.get<string[]>(MESSAGES_KEY) ?? [];
     await ctx.ext.globalState.update(MESSAGES_KEY, [message, ...saved.filter(s => s !== message)].slice(0, 30));
@@ -566,7 +581,7 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
     vscode.window.setStatusBarMessage(`Git Tool: committed ${repoName(repo)}${push ? ' — pushing' : ''}`, 5000);
     if (push) {
       this.reportProgress(`Pushing ${repoName(repo)}`);
-      await ops.push(repo, undefined, false, false, false, knownTree);
+      await ops.push(repo, undefined, false, false, false, tree);
     }
     return true;
   }

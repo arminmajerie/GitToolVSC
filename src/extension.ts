@@ -4,6 +4,7 @@ import { addToGitignore, CommitView, deleteUntracked, Group, openChangeDiff, sta
 import { ctx } from './ctx';
 import { output } from './git';
 import { LogViews } from './logView';
+import { registerNativeLogViews } from './nativeViews';
 import * as ops from './ops';
 import { FileChange } from './parse';
 import { Repos } from './repos';
@@ -13,12 +14,12 @@ import { interactiveRebase } from './rebaseEditor';
 import { showStashChanges } from './commitView';
 import { StatusBar } from './statusBar';
 import { StagedDecorations } from './decorations';
-import { commitChanges, diffFile, EMPTY, nameStatus, openChanges, parentsOf, revUri, RevisionProvider, SCHEME, short, workUri } from './uris';
+import { commitChanges, diffFile, EMPTY, nameStatus, openChanges, parentsOf, revUri, RevisionProvider, SCHEME, short, openWorkingFile, workUri } from './uris';
 
 interface BranchCtx { repo: string; refName: string; branchKind: ops.RefKind }
 interface CommitCtx { repo: string; hash: string; hashes?: string[] }
 interface FileCtx { repo: string; left: string; right: string; path: string; oldPath: string; status: string }
-interface ChangeCtx { repo: string; changeGroup: Group; path: string; oldPath: string; status: string; paths?: string[] }
+interface ChangeCtx { repo: string; changeGroup: Group; path: string; oldPath: string; status: string; paths?: string[]; dir?: string }
 interface StashCtx { repo: string; ref: string }
 
 function cmd<T extends { repo: string }>(id: string, fn: (a: T) => unknown): vscode.Disposable {
@@ -37,6 +38,19 @@ function webviewCommands(): vscode.Disposable[] {
     cmd<BranchCtx>(`vscgit.br.${id}`, a => ops.branchAction(a.repo, action, { kind: a.branchKind, name: a.refName }));
   const fileChange = (a: FileCtx): FileChange => ({ status: a.status, path: a.path, oldPath: a.oldPath || undefined });
   const changePaths = (a: ChangeCtx) => (a.paths?.length ? a.paths : [a.path]);
+  // Folder and repository rows carry `dir`; file rows act on the selected files.
+  const changeUris = (a: ChangeCtx) => (a.dir !== undefined ? [a.dir] : changePaths(a)).map(p => workUri(a.repo, p));
+  const revealTarget = async (a: ChangeCtx): Promise<vscode.Uri> => {
+    let uri = changeUris(a)[0];
+    // Deleted files no longer exist: reveal the nearest existing folder instead.
+    for (;;) {
+      try { await vscode.workspace.fs.stat(uri); return uri; } catch { /* missing */ }
+      const parent = vscode.Uri.joinPath(uri, '..');
+      if (parent.fsPath === uri.fsPath) return uri;
+      uri = parent;
+    }
+  };
+  const eol = process.platform === 'win32' ? '\r\n' : '\n';
   const hs = (a: CommitCtx) => (a.hashes?.length ? a.hashes : [a.hash]);
   return [
     br('checkout', 'checkout'),
@@ -89,7 +103,7 @@ function webviewCommands(): vscode.Disposable[] {
       const doc = await vscode.workspace.openTextDocument(revUri(a.repo, a.status === 'D' ? a.oldPath || a.path : a.path, a.status === 'D' ? a.left : a.right));
       await vscode.window.showTextDocument(doc, { preview: true });
     }),
-    cmd<FileCtx>('vscgit.f.openFile', a => vscode.window.showTextDocument(workUri(a.repo, a.path))),
+    cmd<FileCtx>('vscgit.f.openFile', a => openWorkingFile(a.repo, a.path)),
     cmd<FileCtx>('vscgit.f.history', a => ctx.log.show(a.repo, { paths: [a.path] })),
     cmd<FileCtx>('vscgit.f.getFromRevision', async a => {
       const c = await vscode.window.showWarningMessage(`Replace the local ${a.path} with the version from ${short(a.right)}?`, { modal: true }, 'Get');
@@ -99,7 +113,7 @@ function webviewCommands(): vscode.Disposable[] {
     }),
 
     cmd<ChangeCtx>('vscgit.ch.diff', a => openChangeDiff(a.repo, a.changeGroup, { status: a.status, path: a.path, oldPath: a.oldPath || undefined })),
-    cmd<ChangeCtx>('vscgit.ch.open', a => vscode.window.showTextDocument(workUri(a.repo, a.path))),
+    cmd<ChangeCtx>('vscgit.ch.open', a => openWorkingFile(a.repo, a.path)),
     cmd<ChangeCtx>('vscgit.ch.stage', a => stagePaths(a.repo, changePaths(a))),
     cmd<ChangeCtx>('vscgit.ch.unstage', a => unstagePaths(a.repo, changePaths(a))),
     cmd<ChangeCtx>('vscgit.ch.rollback', a => rollback(a.repo, changePaths(a))),
@@ -108,6 +122,10 @@ function webviewCommands(): vscode.Disposable[] {
     cmd<ChangeCtx>('vscgit.ch.exclude', a => addToGitignore(a.repo, changePaths(a), true)),
     cmd<ChangeCtx>('vscgit.ch.shelve', a => ops.stash(a.repo, changePaths(a))),
     cmd<ChangeCtx>('vscgit.ch.history', a => ctx.log.show(a.repo, { paths: [a.path] })),
+    cmd<ChangeCtx>('vscgit.ch.copyPath', a => vscode.env.clipboard.writeText(changeUris(a).map(u => u.fsPath).join(eol))),
+    cmd<ChangeCtx>('vscgit.ch.copyRelativePath', a => vscode.env.clipboard.writeText(changeUris(a).map(u => vscode.workspace.asRelativePath(u)).join(eol))),
+    cmd<ChangeCtx>('vscgit.ch.revealInExplorer', async a => vscode.commands.executeCommand('revealInExplorer', await revealTarget(a))),
+    cmd<ChangeCtx>('vscgit.ch.revealInOS', async a => vscode.commands.executeCommand('revealFileInOS', await revealTarget(a))),
 
     cmd<StashCtx>('vscgit.st.apply', a => ops.stashApply(a.repo, a.ref, false)),
     cmd<StashCtx>('vscgit.st.pop', a => ops.stashApply(a.repo, a.ref, true)),
@@ -138,9 +156,8 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.window.registerFileDecorationProvider(decorations),
     output(),
     vscode.workspace.registerTextDocumentContentProvider(SCHEME, new RevisionProvider()),
-    vscode.window.registerWebviewViewProvider('vscgit.branches', logViews.provider('branches'), { webviewOptions: { retainContextWhenHidden: true } }),
     vscode.window.registerWebviewViewProvider('vscgit.log', logViews.provider('commits'), { webviewOptions: { retainContextWhenHidden: true } }),
-    vscode.window.registerWebviewViewProvider('vscgit.changes', logViews.provider('details'), { webviewOptions: { retainContextWhenHidden: true } }),
+    ...registerNativeLogViews(logViews.main),
     vscode.window.registerWebviewViewProvider('vscgit.commit', commitView, { webviewOptions: { retainContextWhenHidden: true } }),
     ...registerResourceCommands(blame),
     ...webviewCommands(),

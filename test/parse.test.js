@@ -3,7 +3,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const p = require('../out/parse.js');
 const { groupTargetPaths, repositoryScopes, dependencyOrder } = require('../out/targetGrouping.js');
-const { computeGraph } = require('../media/graph.js');
+const { computeGraph } = require('../webview/src/shared/graph.ts');
 
 test('parseLog splits records and parents', () => {
   const out = 'a1\x1fb1 c1\x1fAnn\x1fann@x\x1f100\x1fHEAD -> main, origin/main\x1fMerge\x1e\nb1\x1f\x1fBob\x1fbob@x\x1f90\x1f\x1fInit\x1e\n';

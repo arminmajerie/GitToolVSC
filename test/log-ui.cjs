@@ -9,12 +9,12 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
     await page.setContent('<body class="page-log"><div id="app"></div></body>');
-    for (const file of ['common.css', 'log.css']) await page.addStyleTag({ content: fs.readFileSync(path.join(__dirname, '../media', file), 'utf8') });
+    await page.addStyleTag({ content: fs.readFileSync(path.join(__dirname, '../media/dist/log.css'), 'utf8') });
     await page.evaluate(() => {
       window.sent = [];
       window.acquireVsCodeApi = () => ({ getState: () => ({}), setState: () => {}, postMessage: m => window.sent.push(m) });
     });
-    for (const file of ['common.js', 'graph.js', 'log.js']) await page.addScriptTag({ content: fs.readFileSync(path.join(__dirname, '../media', file), 'utf8') });
+    await page.addScriptTag({ content: fs.readFileSync(path.join(__dirname, '../media/dist/log.js'), 'utf8') });
     const send = data => page.evaluate(data => window.dispatchEvent(new MessageEvent('message', { data })), data);
     await send({ type: 'init', part: 'commits', mode: 'main' });
     await send({ type: 'filter', repo: '/work', repoName: 'All repositories', paths: 'All repositories', graphLayout: 'compact', order: 'date' });

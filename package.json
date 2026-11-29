@@ -77,24 +77,30 @@
         {
           "type": "webview",
           "id": "vscgit.commit",
-          "name": "Commit"
+          "name": "Commit",
+          "contextualTitle": "GitCommit",
+          "icon": "media/git-commit.svg"
         }
       ],
       "vscgitPanel": [
         {
-          "type": "webview",
           "id": "vscgit.branches",
-          "name": "Branches"
+          "name": "Branches",
+          "contextualTitle": "GitBranch",
+          "icon": "media/git-branch.svg"
         },
         {
           "type": "webview",
           "id": "vscgit.log",
-          "name": "Log"
+          "name": "Log",
+          "contextualTitle": "GitLog",
+          "icon": "media/git-log.svg"
         },
         {
-          "type": "webview",
           "id": "vscgit.changes",
-          "name": "Changes"
+          "name": "Changes",
+          "contextualTitle": "GitChanges",
+          "icon": "media/git-changes.svg"
         }
       ]
     },
@@ -494,6 +500,22 @@
         "title": "Show History"
       },
       {
+        "command": "vscgit.ch.copyPath",
+        "title": "Copy Path"
+      },
+      {
+        "command": "vscgit.ch.copyRelativePath",
+        "title": "Copy Relative Path"
+      },
+      {
+        "command": "vscgit.ch.revealInExplorer",
+        "title": "Show in Explorer"
+      },
+      {
+        "command": "vscgit.ch.revealInOS",
+        "title": "Show in OS Explorer"
+      },
+      {
         "command": "vscgit.st.apply",
         "title": "Unshelve (Apply)"
       },
@@ -508,6 +530,60 @@
       {
         "command": "vscgit.st.showChanges",
         "title": "Show All Changes"
+      },
+      {
+        "command": "vscgit.branchTree.filter",
+        "title": "Show in Log"
+      },
+      {
+        "command": "vscgit.branchTree.showAll",
+        "title": "Show All Branches in Log",
+        "icon": "$(list-unordered)"
+      },
+      {
+        "command": "vscgit.branchTree.newBranch",
+        "title": "New Branch...",
+        "icon": "$(add)"
+      },
+      {
+        "command": "vscgit.branchTree.fetch",
+        "title": "Fetch",
+        "icon": "$(repo-fetch)"
+      },
+      {
+        "command": "vscgit.branchTree.locate",
+        "title": "Navigate Log to Selected Branch Head",
+        "icon": "$(target)"
+      },
+      {
+        "command": "vscgit.branchTree.refresh",
+        "title": "Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "vscgit.branchTree.groupOn",
+        "title": "Group By Directory",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "vscgit.branchTree.groupOff",
+        "title": "Show as List",
+        "icon": "$(list-flat)"
+      },
+      {
+        "command": "vscgit.changesTree.showAll",
+        "title": "Show All Changes",
+        "icon": "$(diff-multiple)"
+      },
+      {
+        "command": "vscgit.changesTree.groupOn",
+        "title": "Group By Directory",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "vscgit.changesTree.groupOff",
+        "title": "Show as List",
+        "icon": "$(list-flat)"
       }
     ],
     "submenus": [
@@ -522,8 +598,14 @@
     ],
     "menus": {
       "vscgit.ignoreDestination": [
-        { "command": "vscgit.ignore", "group": "1_ignore@1" },
-        { "command": "vscgit.exclude", "group": "1_ignore@2" }
+        {
+          "command": "vscgit.ignore",
+          "group": "1_ignore@1"
+        },
+        {
+          "command": "vscgit.exclude",
+          "group": "1_ignore@2"
+        }
       ],
       "explorer/context": [
         {
@@ -918,6 +1000,26 @@
           "when": "webviewSection == 'change' && changeGroup != 'untracked'"
         },
         {
+          "command": "vscgit.ch.copyPath",
+          "group": "5_copy@1",
+          "when": "webviewSection == 'change'"
+        },
+        {
+          "command": "vscgit.ch.copyRelativePath",
+          "group": "5_copy@2",
+          "when": "webviewSection == 'change'"
+        },
+        {
+          "command": "vscgit.ch.revealInExplorer",
+          "group": "6_reveal@1",
+          "when": "webviewSection == 'change'"
+        },
+        {
+          "command": "vscgit.ch.revealInOS",
+          "group": "6_reveal@2",
+          "when": "webviewSection == 'change'"
+        },
+        {
           "command": "vscgit.st.apply",
           "group": "1_apply@1",
           "when": "webviewSection == 'stash'"
@@ -1156,6 +1258,22 @@
           "when": "false"
         },
         {
+          "command": "vscgit.ch.copyPath",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.ch.copyRelativePath",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.ch.revealInExplorer",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.ch.revealInOS",
+          "when": "false"
+        },
+        {
           "command": "vscgit.st.apply",
           "when": "false"
         },
@@ -1170,6 +1288,204 @@
         {
           "command": "vscgit.st.showChanges",
           "when": "false"
+        },
+        {
+          "command": "vscgit.branchTree.filter",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.branchTree.showAll",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.branchTree.newBranch",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.branchTree.fetch",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.branchTree.locate",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.branchTree.refresh",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.branchTree.groupOn",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.branchTree.groupOff",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.changesTree.showAll",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.changesTree.groupOn",
+          "when": "false"
+        },
+        {
+          "command": "vscgit.changesTree.groupOff",
+          "when": "false"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "vscgit.branchTree.newBranch",
+          "when": "view == vscgit.branches",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vscgit.branchTree.fetch",
+          "when": "view == vscgit.branches",
+          "group": "navigation@2"
+        },
+        {
+          "command": "vscgit.branchTree.locate",
+          "when": "view == vscgit.branches",
+          "group": "navigation@3"
+        },
+        {
+          "command": "vscgit.branchTree.groupOn",
+          "when": "view == vscgit.branches && !vscgit.tree.groupBranches",
+          "group": "navigation@4"
+        },
+        {
+          "command": "vscgit.branchTree.groupOff",
+          "when": "view == vscgit.branches && vscgit.tree.groupBranches",
+          "group": "navigation@4"
+        },
+        {
+          "command": "vscgit.branchTree.showAll",
+          "when": "view == vscgit.branches",
+          "group": "1_log@1"
+        },
+        {
+          "command": "vscgit.branchTree.refresh",
+          "when": "view == vscgit.branches",
+          "group": "1_log@2"
+        },
+        {
+          "command": "vscgit.changesTree.showAll",
+          "when": "view == vscgit.changes",
+          "group": "navigation@1"
+        },
+        {
+          "command": "vscgit.changesTree.groupOn",
+          "when": "view == vscgit.changes && !vscgit.tree.groupFiles",
+          "group": "navigation@2"
+        },
+        {
+          "command": "vscgit.changesTree.groupOff",
+          "when": "view == vscgit.changes && vscgit.tree.groupFiles",
+          "group": "navigation@2"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "vscgit.br.checkout",
+          "group": "1_checkout@1",
+          "when": "view == vscgit.branches && viewItem =~ /^branch / && viewItem =~ /notCurrent/"
+        },
+        {
+          "command": "vscgit.br.newBranchFrom",
+          "group": "1_checkout@2",
+          "when": "view == vscgit.branches && viewItem =~ /^branch /"
+        },
+        {
+          "command": "vscgit.br.checkoutRebase",
+          "group": "1_checkout@3",
+          "when": "view == vscgit.branches && viewItem =~ /^branch / && viewItem =~ /^branch local / && viewItem =~ /notCurrent/"
+        },
+        {
+          "command": "vscgit.br.compare",
+          "group": "2_compare@1",
+          "when": "view == vscgit.branches && viewItem =~ /^branch / && viewItem =~ /notCurrent/"
+        },
+        {
+          "command": "vscgit.br.diffWorking",
+          "group": "2_compare@2",
+          "when": "view == vscgit.branches && viewItem =~ /^branch /"
+        },
+        {
+          "command": "vscgit.br.showLog",
+          "group": "2_compare@3",
+          "when": "view == vscgit.branches && viewItem =~ /^branch /"
+        },
+        {
+          "command": "vscgit.br.rebaseOnto",
+          "group": "3_merge@1",
+          "when": "view == vscgit.branches && viewItem =~ /^branch / && viewItem =~ /notCurrent/"
+        },
+        {
+          "command": "vscgit.br.merge",
+          "group": "3_merge@2",
+          "when": "view == vscgit.branches && viewItem =~ /^branch / && viewItem =~ /notCurrent/"
+        },
+        {
+          "command": "vscgit.br.update",
+          "group": "4_sync@1",
+          "when": "view == vscgit.branches && viewItem =~ /^branch / && viewItem =~ /hasUpstream|^branch remote /"
+        },
+        {
+          "command": "vscgit.br.push",
+          "group": "4_sync@2",
+          "when": "view == vscgit.branches && viewItem =~ /^branch / && viewItem =~ /^branch local /"
+        },
+        {
+          "command": "vscgit.br.rename",
+          "group": "5_edit@1",
+          "when": "view == vscgit.branches && viewItem =~ /^branch / && viewItem =~ /^branch local /"
+        },
+        {
+          "command": "vscgit.br.delete",
+          "group": "5_edit@2",
+          "when": "view == vscgit.branches && viewItem =~ /^branch / && viewItem =~ /notCurrent/"
+        },
+        {
+          "command": "vscgit.br.favorite",
+          "group": "5_edit@3",
+          "when": "view == vscgit.branches && viewItem =~ /^branch /"
+        },
+        {
+          "command": "vscgit.br.copyName",
+          "group": "5_edit@4",
+          "when": "view == vscgit.branches && viewItem =~ /^branch /"
+        },
+        {
+          "command": "vscgit.f.showDiff",
+          "group": "1_diff@1",
+          "when": "view == vscgit.changes && viewItem == commitFile"
+        },
+        {
+          "command": "vscgit.f.compareWithLocal",
+          "group": "1_diff@2",
+          "when": "view == vscgit.changes && viewItem == commitFile"
+        },
+        {
+          "command": "vscgit.f.openRevision",
+          "group": "2_open@1",
+          "when": "view == vscgit.changes && viewItem == commitFile"
+        },
+        {
+          "command": "vscgit.f.openFile",
+          "group": "2_open@2",
+          "when": "view == vscgit.changes && viewItem == commitFile"
+        },
+        {
+          "command": "vscgit.f.history",
+          "group": "3_history@1",
+          "when": "view == vscgit.changes && viewItem == commitFile"
+        },
+        {
+          "command": "vscgit.f.getFromRevision",
+          "group": "4_apply@1",
+          "when": "view == vscgit.changes && viewItem == commitFile"
         }
       ]
     },
@@ -1229,19 +1545,15 @@
       }
     ]
   },
-  "scripts": {
-    "compile": "node -e \"require('node:fs').rmSync('out', { recursive: true, force: true })\" && tsc -p ./",
-    "watch": "tsc -watch -p ./",
-    "test": "npm run compile && node --require ./test/setup.cjs --test test/*.test.js",
-    "package": "npm test && vsce package --no-dependencies --skip-license"
-  },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/vscode": "~1.120.0",
     "@vscode/vsce": "^4.1.0",
     "gifenc": "^1.0.3",
     "pngjs": "^7.0.0",
-    "typescript": "^5.9.0"
+    "typescript": "^5.9.0",
+    "vite": "^7.3.8",
+    "vite-plugin-solid": "^2.11.17"
   },
   "overrides": {
     "@vscode/vsce": {
@@ -1249,6 +1561,20 @@
     }
   },
   "allowScripts": {
-    "@vscode/vsce-sign": false
+    "@vscode/vsce-sign": false,
+    "esbuild@0.28.2": true
+  },
+  "dependencies": {
+    "@arminmajerie/dockview-solid": "5.0.6",
+    "@arminmajerie/pragmatic-drag-and-drop": "1.0.2",
+    "@arminmajerie/pragmatic-drag-and-drop-hitbox": "1.0.3",
+    "solid-js": "^1.9.20"
+  },
+  "scripts": {
+    "compile": "node -e \"require('node:fs').rmSync('out', { recursive: true, force: true })\" && tsc -p ./ && npm run build:webview",
+    "build:webview": "tsc --noEmit -p webview && node webview/build.mjs",
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node --require ./test/setup.cjs --test test/*.test.js",
+    "package": "npm test && vsce package --no-dependencies --skip-license"
   }
 }

@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { mergeRepositoryLogs } = require('../out/repositoryLog');
-const { computeGraph, computeRepositoryGraph, graphWidth, graphMetrics } = require('../media/graph');
+const { computeGraph, computeRepositoryGraph, graphWidth, graphMetrics } = require('../webview/src/shared/graph.ts');
 test('aggregate log keeps repository ownership, deduplicates shared objects and applies a global limit', () => {
   const commit = (h, at) => ({ h, at, p: [], an: 'Test', ae: 'test@local', refs: '', s: h });
   const rows = mergeRepositoryLogs([
