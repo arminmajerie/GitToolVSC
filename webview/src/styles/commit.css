@@ -28,6 +28,7 @@ body { display: flex; flex-direction: column; }
 .changes > .tree-row.section { padding-left: 4px; }
 .tree-row.repository-group { padding-left: 18px; }
 .banner { padding: 6px 10px; background: var(--vscode-inputValidation-warningBackground); border: 1px solid var(--vscode-inputValidation-warningBorder, transparent); margin: 4px; }
+.banner.info { background: var(--vscode-inputValidation-infoBackground); border-color: var(--vscode-inputValidation-infoBorder, transparent); }
 .row-actions { display: none; gap: 0; }
 .tree-row:hover .row-actions, .tree-row.selected .row-actions { display: inline-flex; }
 .row-actions .tbtn { min-width: 20px; height: 20px; padding: 0 2px; }

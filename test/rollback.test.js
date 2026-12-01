@@ -61,3 +61,24 @@ test('rollback of selected files restores tracked changes, removes added files a
   assert.equal(read('keep.yml'), 'unselected change');
   assert.deepEqual(gitAt(repo, ['status', '--porcelain=v1']).split(/\r?\n/).filter(Boolean), [' M keep.yml']);
 });
+
+test('staging files of a removed folder works for staged-new files and for paths already gone from the index', async t => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'gittool-addpaths-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const write = (name, text) => { fs.mkdirSync(path.dirname(path.join(repo, name)), { recursive: true }); fs.writeFileSync(path.join(repo, name), text); };
+  gitAt(repo, ['init', '-q', '-b', 'main']);
+  write('keep.txt', 'base');
+  write('old/tracked.ps1', 'base');
+  gitAt(repo, ['add', '.']);
+  gitAt(repo, ['commit', '-q', '-m', 'base']);
+
+  write('old/new.ps1', 'new');
+  gitAt(repo, ['add', 'old/new.ps1']);
+  fs.renameSync(path.join(repo, 'old'), path.join(repo, 'moved'));
+
+  const { addPaths } = loadRollback();
+  await addPaths(repo, ['old/tracked.ps1', 'old/new.ps1', 'old/stale.ps1', 'moved/tracked.ps1', 'moved/new.ps1']);
+
+  const status = gitAt(repo, ['status', '--porcelain=v1']).split(/\r?\n/).filter(Boolean).sort();
+  assert.deepEqual(status, ['A  moved/new.ps1', 'R  old/tracked.ps1 -> moved/tracked.ps1']);
+});

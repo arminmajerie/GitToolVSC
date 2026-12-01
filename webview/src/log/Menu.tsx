@@ -116,8 +116,8 @@ function Menu(props: { menu: OpenMenu }): JSX.Element {
             {([label, value]) => <Entry label={label} message={{ type: 'setDate', since: value, label: value ? label : '' }} />}
           </For>
           <Heading label="Custom range" />
-          <label>Since <input ref={since} type="date" aria-label="Since" /></label>
-          <label>Until <input ref={until} type="date" aria-label="Until" /></label>
+          <label class="date-field">Since <input ref={since} type="date" aria-label="Since" /></label>
+          <label class="date-field">Until <input ref={until} type="date" aria-label="Until" /></label>
           <button class="menu-apply" onClick={() => send({ type: 'setDate', since: since.value, until: until.value, label: `${since.value || '\u2026'} \u2013 ${until.value || '\u2026'}` })}>Apply</button>
         </>
       );

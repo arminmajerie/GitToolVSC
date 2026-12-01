@@ -46,10 +46,11 @@ export class StatusBar implements vscode.Disposable {
       this.item.hide();
       return;
     }
-    const shown = await ops.displayedBranch(repo);
-    const upstream = shown.detached && shown.upstream ? shown.upstream : '@{upstream}';
-    const counts = (await gitTry(repo, ['rev-list', '--left-right', '--count', `${upstream}...HEAD`]))?.trim().split(/\s+/).map(Number);
-    const branch = shown.name ?? (await gitTry(repo, ['rev-parse', '--short', 'HEAD']))?.trim() ?? '?';
+    const [symbolic, counts] = await Promise.all([
+      ops.currentBranch(repo),
+      gitTry(repo, ['rev-list', '--left-right', '--count', '@{upstream}...HEAD']).then(o => o?.trim().split(/\s+/).map(Number))
+    ]);
+    const branch = symbolic ?? (await gitTry(repo, ['rev-parse', '--short', 'HEAD']))?.trim() ?? '?';
     let sync = '';
     if (counts && counts.length === 2) {
       if (counts[1]) sync += ` \u2191${counts[1]}`;

@@ -6,7 +6,7 @@ import { post } from '../shared/vscode';
 
 export interface Commit { h: string; p: string[]; repo?: string; repositories?: string[]; ae: string; an: string; at: number; s: string; refs?: string }
 export interface Ref { name: string; hash: string; favorite?: boolean; upstream?: string; track?: string }
-export interface Branches { current: string; head: string; detached?: boolean; customOrder?: boolean; local: Ref[]; remote: Ref[]; tags: Ref[] }
+export interface Branches { current: string; head: string; local: Ref[]; remote: Ref[]; tags: Ref[] }
 export interface SelectedBranch { kind: 'local' | 'remote' | 'tag'; name: string; hash: string }
 export interface CommitInfo { hash: string; message: string; an: string; ae: string; at: number; cn: string; ce: string; ct: number; parents: string[] }
 export interface Details { none?: boolean; files: FileEntry[]; repo?: string; left: string; right: string; compare?: boolean; count?: number; range?: boolean; highlight?: string[]; info?: CommitInfo }

@@ -78,7 +78,6 @@ export class Repos implements vscode.Disposable {
       if (s.focused && this._current) this.changed(this._current);
     }));
     this.disposables.push(vscode.window.onDidChangeActiveTextEditor(e => this.followEditor(e)));
-    this.watchTerminals();
   }
 
   get current(): string | undefined {
@@ -87,14 +86,10 @@ export class Repos implements vscode.Disposable {
 
   async init(): Promise<void> {
     await this.discover();
-    const terminal = await this.terminalRoot();
-    if (terminal) this.setCurrent(terminal);
-    else {
-      const saved = this.state.get<string>('vscgit.currentRepo');
-      if (saved && this.known.some(k => samePath(k, saved))) this.setCurrent(saved);
-      await this.followEditor(vscode.window.activeTextEditor);
-      if (!this._current && this.known.length) this.setCurrent(this.known[0]);
-    }
+    const saved = this.state.get<string>('vscgit.currentRepo');
+    if (saved && this.known.some(k => samePath(k, saved))) this.setCurrent(saved);
+    await this.followEditor(vscode.window.activeTextEditor);
+    if (!this._current && this.known.length) this.setCurrent(this.known[0]);
   }
 
   setCurrent(repo: string | undefined): void {
@@ -106,45 +101,9 @@ export class Repos implements vscode.Disposable {
   }
 
   private async followEditor(e: vscode.TextEditor | undefined): Promise<void> {
-    if (await this.terminalRoot()) return;
     if (!e || e.document.uri.scheme !== 'file') return;
     if (!vscode.workspace.getConfiguration('vscgit').get<boolean>('followActiveEditor', true)) return;
     const root = await this.rootOf(e.document.uri.fsPath);
-    if (root) this.setCurrent(root);
-  }
-
-  /** Repository of the active terminal, when its cwd is inside the workspace. */
-  private async terminalRoot(): Promise<string | undefined> {
-    const cwd = vscode.window.activeTerminal?.shellIntegration?.cwd?.fsPath;
-    if (!cwd) return undefined;
-    const root = await this.rootOf(cwd);
-    if (!root) return undefined;
-    const inside = (vscode.workspace.workspaceFolders ?? []).some(folder => {
-      const relative = path.relative(folder.uri.fsPath, root);
-      return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
-    });
-    return inside ? root : undefined;
-  }
-
-  private readonly boundTerminals = new Set<vscode.Terminal>();
-
-  private watchTerminals(): void {
-    const bind = (terminal: vscode.Terminal) => {
-      if (this.boundTerminals.has(terminal) || !terminal.shellIntegration) return;
-      this.boundTerminals.add(terminal);
-    };
-    for (const terminal of vscode.window.terminals) bind(terminal);
-    this.disposables.push(vscode.window.onDidChangeTerminalShellIntegration(e => {
-      bind(e.terminal);
-      void this.applyTerminal(e.terminal);
-    }));
-    this.disposables.push(vscode.window.onDidEndTerminalShellExecution(e => { void this.applyTerminal(e.terminal); }));
-    this.disposables.push(vscode.window.onDidChangeActiveTerminal(terminal => { if (terminal) void this.applyTerminal(terminal); }));
-  }
-
-  private async applyTerminal(terminal: vscode.Terminal): Promise<void> {
-    if (terminal !== vscode.window.activeTerminal) return;
-    const root = await this.terminalRoot();
     if (root) this.setCurrent(root);
   }
 

@@ -29,6 +29,8 @@ interface RepoStatus {
   repoName: string;
   branch?: string;
   state?: string;
+  /** A Git Tool operation still running in this repository; its intermediate state is not a conflict. */
+  busy?: string;
   stashes: Stash[];
   childPaths?: string[];
   sync?: Sync;
@@ -435,8 +437,12 @@ function Changes(): JSX.Element {
   });
   return (
     <div ref={box} class="changes" tabindex="0" onScroll={() => setScrollTop(box.scrollTop)}>
-      <Show when={repoData().state}>
-        <div class="banner">{`${repoData().state} in progress. Resolve conflicts, then continue from the Git menu (Merge... / Rebase...).`}</div>
+      <Show when={repoData().busy} fallback={
+        <Show when={repoData().state}>
+          <div class="banner">{`${repoData().state} in progress. Resolve conflicts, then continue from the Git menu (Merge... / Rebase...).`}</div>
+        </Show>
+      }>
+        <div class="banner info">{`${repoData().busy}\u2026 Please wait until it has finished.`}</div>
       </Show>
       <div ref={top} style={{ height: range().start * ROW_H + 'px' }} />
       <For each={visible()}>{row => <RowView row={row} />}</For>

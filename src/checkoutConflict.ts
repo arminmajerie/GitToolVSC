@@ -6,7 +6,8 @@ import { openDiff, revUri, workUri } from './uris';
 export function checkoutConflictPaths(message: string): string[] {
   return [...new Set(message.split(/\r?\n/).filter(line => /^\t/.test(line))
     .map(line => line.slice(1)).filter(file => file && !path.isAbsolute(file)
-      && !/^[A-Za-z]:[\\/]/.test(file) && !file.split(/[\\/]/).includes('..')))];
+      && !/^(?:[A-Za-z]:[\\/]|[\\]{2})/.test(file)
+      && !file.split(/[\\/]/).includes('..')))];
 }
 
 function escape(value: string): string {

@@ -3,7 +3,6 @@ import * as vscode from 'vscode';
 import { ctx, LogHost } from './ctx';
 import { git, gitTry, output } from './git';
 import { webviewHtml } from './html';
-import { BranchOrder, presentBranches } from './branchList';
 import * as ops from './ops';
 import { registerPromptHost } from './prompt';
 import { Commit, escapeBre, FileChange, LOG_FORMAT, parseLog, RefInfo } from './parse';
@@ -12,10 +11,7 @@ import { mapBounded } from './asyncCache';
 import { mergeRepositoryLogs, RepositoryCommit } from './repositoryLog';
 import { PersistentHistory, SnapshotStore } from './persistentHistory';
 import { commitChanges, diffFile, EMPTY, nameStatus, openChanges, short } from './uris';
-
-function branchOrderKey(repo: string): string {
-  return 'vscgit.branchOrder:' + repo.toLowerCase();
-}
+import { revisionRecordedBy } from './submoduleAlign';
 
 export interface LogFilter {
   text: string;
@@ -300,15 +296,6 @@ export class LogController implements vscode.Disposable {
         else if (m.action === 'fetch') await ops.fetch(repo);
         else await ops.branchAction(repo, m.action, { kind: m.kind, name: m.name });
         break;
-      case 'reorderBranches': {
-        if ((m.kind !== 'local' && m.kind !== 'remote') || !Array.isArray(m.names)) break;
-        const names = m.names.filter((name: unknown): name is string => typeof name === 'string' && name.length > 0);
-        const key = branchOrderKey(repo);
-        const prev = ctx.ext.globalState.get<BranchOrder>(key) ?? {};
-        await ctx.ext.globalState.update(key, { ...prev, [m.kind]: names });
-        await this.refresh(true);
-        break;
-      }
       case 'commitAction':
         if (m.action === 'cherryPick') {
           const selected = (m.hashes as string[]).map(hash => this.commits.find(c => c.h === hash) as RepositoryCommit | undefined);
@@ -375,8 +362,7 @@ export class LogController implements vscode.Disposable {
     const { allRefs, head, cur } = state;
     this.userEmail = state.me;
     const headHash = head?.trim() ?? '';
-    const order = ctx.ext?.globalState?.get<BranchOrder>(branchOrderKey(repo));
-    const sig = headHash + '|' + (cur ?? '') + '|' + allRefs.map(r => r.kind + r.name + r.hash + (r.track ?? '')).join('|') + '|' + [...ops.favorites(repo)].join(',') + '|' + JSON.stringify(order ?? {});
+    const sig = headHash + '|' + (cur ?? '') + '|' + allRefs.map(r => r.kind + r.name + r.hash + (r.track ?? '')).join('|') + '|' + [...ops.favorites(repo)].join(',');
     if (!force && sig === this.sig) return false;
     this.sig = sig;
     this.post(this.filterState());
@@ -388,18 +374,14 @@ export class LogController implements vscode.Disposable {
   private sendBranches(repo: string, all: RefInfo[], head: string, cur: string | undefined): void {
     const fav = ops.favorites(repo);
     const map = (r: RefInfo) => ({ name: r.name, hash: r.hash, upstream: r.upstream, track: r.track, favorite: fav.has(`${r.kind}:${r.name}`) });
-    const order = ctx.ext?.globalState?.get<BranchOrder>(branchOrderKey(repo));
-    const presented = presentBranches(head, cur, all.filter(r => r.kind === 'local').map(map), all.filter(r => r.kind === 'remote').map(map), order);
     this.post({
       type: 'branches',
       repo,
-      current: presented.current,
-      detached: presented.detached,
+      current: cur,
       head,
-      local: presented.local,
-      remote: presented.remote,
-      tags: all.filter(r => r.kind === 'tag').sort((a, b) => b.date - a.date).map(map),
-      customOrder: !!order?.local?.length || !!order?.remote?.length
+      local: all.filter(r => r.kind === 'local').map(map),
+      remote: all.filter(r => r.kind === 'remote').map(map),
+      tags: all.filter(r => r.kind === 'tag').sort((a, b) => b.date - a.date).map(map)
     });
   }
 
@@ -411,6 +393,15 @@ export class LogController implements vscode.Disposable {
     const cached = this.cache.get('branches') as { head?: string } | undefined;
     const head = cached?.head ?? (await gitTry(this.repo, ['rev-parse', 'HEAD']))?.trim() ?? '';
     await this.sendLog(this.repo, head, keepScroll);
+  }
+
+  /** A submodule is logged at the hash its parent records, never at the parent's branch name. The revision stays before `--`. */
+  private async loggedRevision(node: { repo: string; parent?: string; path?: string }, tree: { repo: string; parent?: string; path?: string }[], args: string[], branch: string): Promise<string[] | undefined> {
+    const revision = await revisionRecordedBy(branch, node, tree, git);
+    if (!revision) return undefined;
+    const separator = args.indexOf('--');
+    if (separator < 0) return [...args, revision];
+    return [...args.slice(0, separator), revision, ...args.slice(separator)];
   }
 
   private async sendLog(repo: string, head: string, keepScroll: boolean): Promise<void> {
@@ -434,9 +425,9 @@ export class LogController implements vscode.Disposable {
       a.push(`--grep=${f.text}`, f.regex ? '-E' : '-F');
       if (!f.matchCase) a.push('-i');
     }
+    const branchFilter = !f.range && f.branch ? f.branch : undefined;
     if (f.range) a.push(f.range);
-    else if (f.branch) a.push(f.branch);
-    else a.push('--branches', '--remotes', '--tags', 'HEAD');
+    else if (!branchFilter) a.push('--branches', '--remotes', '--tags', 'HEAD');
     if (this.mode === 'history' && f.paths.length === 1 && !f.text && !(await isDir(repo, f.paths[0]))) a.push('--follow');
     a.push('--', ...f.paths);
     let commits: Commit[];
@@ -451,7 +442,9 @@ export class LogController implements vscode.Disposable {
         const logs = await mapBounded(selected, 4, async node => {
           if (sequence !== this.logSequence) return { repo: node.repo, commits: [] };
           try {
-            return { repo: node.repo, commits: parseLog(await this.history.read(node.repo, a, () => { gitLogLoads++; return git(node.repo, a); }, rebuild)) };
+            const args = branchFilter ? await this.loggedRevision(node, selected, a, branchFilter) : a;
+            if (!args) return { repo: node.repo, commits: [] };
+            return { repo: node.repo, commits: parseLog(await this.history.read(node.repo, args, () => { gitLogLoads++; return git(node.repo, args); }, rebuild)) };
           } catch (e) {
             error = `${error ? error + '\n' : ''}${repoName(node.repo)}: ${e instanceof Error ? e.message : String(e)}`;
             return { repo: node.repo, commits: [] };
@@ -459,7 +452,10 @@ export class LogController implements vscode.Disposable {
         });
         if (sequence !== this.logSequence) return;
         commits = mergeRepositoryLogs(logs, this.max + 1, f.order);
-      } else commits = parseLog(await this.history.read(repo, a, () => git(repo, a), rebuild));
+      } else {
+        const args = branchFilter ? [...a, branchFilter] : a;
+        commits = parseLog(await this.history.read(repo, args, () => git(repo, args), rebuild));
+      }
     } catch (e) {
       commits = [];
       error = e instanceof Error ? e.message : String(e);

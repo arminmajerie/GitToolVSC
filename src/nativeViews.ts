@@ -1,6 +1,5 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { reorderNames } from './branchList';
 import { ctx } from './ctx';
 import type { LogController } from './logView';
 import * as ops from './ops';
@@ -9,9 +8,7 @@ import { repoName } from './repos';
 // Native tree views for the panel's Branches and Changes; the Log with graph stays a webview.
 
 interface Ref { name: string; hash: string; upstream?: string; track?: string; favorite?: boolean }
-interface BranchesMessage { repo: string; current?: string; detached?: boolean; head: string; local: Ref[]; remote: Ref[]; tags: Ref[]; customOrder?: boolean }
-
-const BRANCH_MIME = 'application/vnd.code.tree.vscgit.branch';
+interface BranchesMessage { repo: string; current?: string; head: string; local: Ref[]; remote: Ref[]; tags: Ref[] }
 interface FileChange { path: string; status: string; oldPath?: string }
 interface CommitInfo { hash: string; parents: string[]; an: string; ae: string; at: number; cn: string; ce: string; ct: number; message: string }
 interface DetailsMessage { none?: boolean; repo?: string; left: string; right: string; files: FileChange[]; info?: CommitInfo; compare?: boolean; count?: number; highlight?: string[] }
@@ -20,13 +17,20 @@ type Kind = 'local' | 'remote' | 'tag';
 
 type BranchNode =
   | { type: 'head'; repo: string; current?: string }
-  | { type: 'section'; id: string; label: string; children: () => BranchNode[]; collapsed?: boolean }
+  | { type: 'section'; id: string; label: string; icon: string; children: () => BranchNode[]; collapsed?: boolean }
   | { type: 'folder'; id: string; label: string; children: BranchNode[] }
-  | { type: 'branch'; repo: string; refName: string; branchKind: Kind; isCurrent: boolean; hasUpstream: boolean; ref: Ref; label: string };
+  | BranchLeaf;
+
+type BranchLeaf = { type: 'branch'; repo: string; refName: string; branchKind: Kind; isCurrent: boolean; hasUpstream: boolean; ref: Ref; label: string; container: string };
 
 const GROUP_BRANCHES = 'vscgit.tree.groupBranches';
 const GROUP_FILES = 'vscgit.tree.groupFiles';
 const DECORATION_SCHEME = 'vscgit-change';
+const BRANCH_MIME = 'application/vnd.code.tree.vscgit.branches';
+
+function orderKey(repo: string): string {
+  return 'vscgit.branchOrder:' + repo.toLowerCase();
+}
 
 function setGroupContext(key: string, value: boolean): void {
   void vscode.commands.executeCommand('setContext', key, value);
@@ -35,11 +39,13 @@ function setGroupContext(key: string, value: boolean): void {
 class BranchesProvider implements vscode.TreeDataProvider<BranchNode>, vscode.TreeDragAndDropController<BranchNode> {
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChangeTreeData = this.changed.event;
-  readonly dropMimeTypes = [BRANCH_MIME];
   readonly dragMimeTypes = [BRANCH_MIME];
+  readonly dropMimeTypes = [BRANCH_MIME];
   data: BranchesMessage | undefined;
+  /** Displayed branch order of every container, filled while the tree renders. */
+  private readonly containers = new Map<string, BranchLeaf[]>();
 
-  constructor(private group: boolean, private readonly reorder: (kind: Kind, names: string[]) => Promise<void>) {}
+  constructor(private group: boolean) {}
 
   setData(data: BranchesMessage): void {
     this.data = data;
@@ -58,12 +64,12 @@ class BranchesProvider implements vscode.TreeDataProvider<BranchNode>, vscode.Tr
       const remotes = [...new Set(d.remote.map(r => r.name.split('/')[0]))];
       const roots: BranchNode[] = [
         { type: 'head', repo: d.repo, current: d.current },
-        { type: 'section', id: 'local', label: 'Local', children: () => this.items(d.local, 'local') },
-        { type: 'section', id: 'remote', label: 'Remote', children: () => remotes.map(rn => ({
-          type: 'section', id: 'remote:' + rn, label: rn, children: () => this.items(d.remote.filter(r => r.name.startsWith(rn + '/')), 'remote', rn)
+        { type: 'section', id: 'local', label: 'Local', icon: 'repo', children: () => this.items(d.local, 'local') },
+        { type: 'section', id: 'remote', label: 'Remote', icon: 'cloud', children: () => remotes.map(rn => ({
+          type: 'section', id: 'remote:' + rn, label: rn, icon: 'remote', children: () => this.items(d.remote.filter(r => r.name.startsWith(rn + '/')), 'remote', rn)
         } as BranchNode)) }
       ];
-      if (d.tags.length) roots.push({ type: 'section', id: 'tags', label: `Tags (${d.tags.length})`, collapsed: true, children: () => this.items(d.tags, 'tag') });
+      if (d.tags.length) roots.push({ type: 'section', id: 'tags', label: `Tags (${d.tags.length})`, icon: 'tag', collapsed: true, children: () => this.items(d.tags, 'tag') });
       return roots;
     }
     if (node.type === 'section') return node.children();
@@ -71,52 +77,66 @@ class BranchesProvider implements vscode.TreeDataProvider<BranchNode>, vscode.Tr
     return [];
   }
 
-  handleDrag(source: readonly BranchNode[], dataTransfer: vscode.DataTransfer): void {
-    const rows = source.filter((node): node is Extract<BranchNode, { type: 'branch' }> => node.type === 'branch' && node.branchKind !== 'tag');
-    if (!rows.length || new Set(rows.map(row => row.branchKind)).size !== 1) return;
-    dataTransfer.set(BRANCH_MIME, new vscode.DataTransferItem(rows.map(row => `${row.branchKind}:${row.refName}`).join('\n')));
-  }
-
-  async handleDrop(target: BranchNode | undefined, dataTransfer: vscode.DataTransfer): Promise<void> {
-    const raw = dataTransfer.get(BRANCH_MIME)?.value;
-    if (typeof raw !== 'string' || !target || target.type !== 'branch' || target.branchKind === 'tag' || !this.data) return;
-    const kind = target.branchKind;
-    const moving = raw.split('\n').filter(line => line.startsWith(kind + ':')).map(line => line.slice(kind.length + 1));
-    const names = (kind === 'local' ? this.data.local : this.data.remote).map(ref => ref.name);
-    const next = reorderNames(names, moving, target.refName, 'before');
-    if (next.join('\n') === names.join('\n')) return;
-    await this.reorder(kind, next);
-  }
-
   private items(list: Ref[], kind: Kind, prefix?: string): BranchNode[] {
     const d = this.data!;
+    const saved = ctx.ext.globalState.get<Record<string, string[]>>(orderKey(d.repo)) ?? {};
+    const base = kind + ':' + (prefix ?? '');
     const label = (r: Ref) => kind === 'remote' && prefix ? r.name.slice(prefix.length + 1) : r.name;
-    const leaf = (r: Ref, text: string): BranchNode => ({
+    const leaf = (r: Ref, text: string, container: string): BranchLeaf => ({
       type: 'branch', repo: d.repo, refName: r.name, branchKind: kind, isCurrent: kind === 'local' && d.current === r.name,
-      hasUpstream: !!r.upstream, ref: r, label: text
+      hasUpstream: !!r.upstream, ref: r, label: text, container
     });
-    // A dragged order is the whole visual order, including branches that are also favorites.
-    if (d.customOrder) return list.map(r => leaf(r, label(r)));
-    const out = list.filter(r => r.favorite).map(r => leaf(r, label(r)));
+    // Branches without a saved position keep Git's order after the saved ones.
+    const ordered = (container: string, leaves: BranchLeaf[]): BranchLeaf[] => {
+      const pos = new Map((saved[container] ?? []).map((n, i) => [n, i]));
+      const sorted = leaves.slice().sort((a, b) => (pos.get(a.refName) ?? Infinity) - (pos.get(b.refName) ?? Infinity));
+      this.containers.set(container, sorted);
+      return sorted;
+    };
+    const out: BranchNode[] = ordered(base + '#fav', list.filter(r => r.favorite).map(r => leaf(r, label(r), base + '#fav')));
     const rest = list.filter(r => !r.favorite);
-    if (!this.group) return out.concat(rest.map(r => leaf(r, label(r))));
-    interface Dir { dirs: Map<string, Dir>; leaves: BranchNode[] }
-    const root: Dir = { dirs: new Map(), leaves: [] };
+    if (!this.group) return out.concat(ordered(base, rest.map(r => leaf(r, label(r), base))));
+    interface Dir { dirs: Map<string, Dir>; leaves: Ref[]; names: string[] }
+    const root: Dir = { dirs: new Map(), leaves: [], names: [] };
     for (const r of rest) {
       const parts = label(r).split('/');
       const name = parts.pop()!;
       let n = root;
       for (const p of parts) {
-        if (!n.dirs.has(p)) n.dirs.set(p, { dirs: new Map(), leaves: [] });
+        if (!n.dirs.has(p)) n.dirs.set(p, { dirs: new Map(), leaves: [], names: [] });
         n = n.dirs.get(p)!;
       }
-      n.leaves.push(leaf(r, name));
+      n.leaves.push(r);
+      n.names.push(name);
     }
     const conv = (n: Dir, key: string): BranchNode[] => [
       ...[...n.dirs].sort((a, b) => a[0].localeCompare(b[0])).map(([name, dir]) => ({ type: 'folder', id: key + '/' + name, label: name, children: conv(dir, key + '/' + name) } as BranchNode)),
-      ...n.leaves
+      ...ordered(key, n.leaves.map((r, i) => leaf(r, n.names[i], key)))
     ];
-    return out.concat(conv(root, kind + ':' + (prefix ?? '')));
+    return out.concat(conv(root, base));
+  }
+
+  handleDrag(source: readonly BranchNode[], data: vscode.DataTransfer): void {
+    const leaves = source.filter((n): n is BranchLeaf => n.type === 'branch');
+    if (leaves.length) data.set(BRANCH_MIME, new vscode.DataTransferItem(leaves));
+  }
+
+  /** Moving down drops below the target, moving up drops above it; only within the same list. */
+  async handleDrop(target: BranchNode | undefined, data: vscode.DataTransfer): Promise<void> {
+    const moved = data.get(BRANCH_MIME)?.value as BranchLeaf[] | undefined;
+    const src = moved?.[0];
+    const d = this.data;
+    if (!d || !src || target?.type !== 'branch' || src.container !== target.container || src.refName === target.refName) return;
+    const names = (this.containers.get(target.container) ?? []).map(n => n.refName);
+    const from = names.indexOf(src.refName);
+    const to = names.indexOf(target.refName);
+    if (from < 0 || to < 0) return;
+    names.splice(from, 1);
+    names.splice(names.indexOf(target.refName) + (from < to ? 1 : 0), 0, src.refName);
+    const key = orderKey(d.repo);
+    const saved = ctx.ext.globalState.get<Record<string, string[]>>(key) ?? {};
+    await ctx.ext.globalState.update(key, { ...saved, [target.container]: names });
+    this.changed.fire();
   }
 
   getTreeItem(node: BranchNode): vscode.TreeItem {
@@ -126,19 +146,22 @@ class BranchesProvider implements vscode.TreeDataProvider<BranchNode>, vscode.Tr
         item.id = 'head';
         item.description = node.current || 'detached';
         item.iconPath = new vscode.ThemeIcon('target');
-        item.tooltip = node.current && this.data?.detached ? `Detached at ${node.current}` : 'Show only the current branch in the log';
+        item.tooltip = 'Show only the current branch in the log';
         item.command = { command: 'vscgit.branchTree.filter', title: 'Show in Log', arguments: [{ refName: 'HEAD' }] };
         return item;
       }
       case 'section': {
         const item = new vscode.TreeItem(node.label, node.collapsed ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.Expanded);
         item.id = 's:' + node.id;
+        // Parents need an icon, otherwise VS Code aligns child icons with the twistie and drops their indent.
+        item.iconPath = new vscode.ThemeIcon(node.icon);
         return item;
       }
       case 'folder': {
         const item = new vscode.TreeItem(node.label, vscode.TreeItemCollapsibleState.Expanded);
         item.id = 'd:' + node.id;
-        item.iconPath = vscode.ThemeIcon.Folder;
+        // A codicon, not ThemeIcon.Folder: that one counts as "no icon" in themes without folder icons.
+        item.iconPath = new vscode.ThemeIcon('symbol-folder');
         return item;
       }
       case 'branch': {
@@ -296,10 +319,9 @@ export function registerNativeLogViews(log: LogController): vscode.Disposable[] 
   const groupFiles = state.get<boolean>(GROUP_FILES, true);
   setGroupContext(GROUP_BRANCHES, groupBranches);
   setGroupContext(GROUP_FILES, groupFiles);
-  const request = (message: { type: string; [k: string]: unknown }) => log.request(message).catch(ops.showGitError);
-  const branches = new BranchesProvider(groupBranches, (kind, names) => request({ type: 'reorderBranches', kind, names }));
+  const branches = new BranchesProvider(groupBranches);
   const changes = new ChangesProvider(groupFiles, () => log.repo);
-  const branchView = vscode.window.createTreeView('vscgit.branches', { treeDataProvider: branches, showCollapseAll: true, dragAndDropController: branches });
+  const branchView = vscode.window.createTreeView('vscgit.branches', { treeDataProvider: branches, dragAndDropController: branches, showCollapseAll: true });
   const changesView = vscode.window.createTreeView('vscgit.changes', { treeDataProvider: changes, showCollapseAll: true });
 
   const updateChangesTitle = () => {
@@ -312,6 +334,7 @@ export function registerNativeLogViews(log: LogController): vscode.Disposable[] 
   const start = () => { void log.start().catch(ops.showGitError); };
   if (branchView.visible || changesView.visible) start();
 
+  const request = (message: { type: string; [k: string]: unknown }) => log.request(message).catch(ops.showGitError);
   const selectedBranch = () => branchView.selection.find((n): n is Extract<BranchNode, { type: 'branch' }> => n.type === 'branch');
   const toggle = (key: string, value: boolean, apply: (v: boolean) => void) => {
     void state.update(key, value);

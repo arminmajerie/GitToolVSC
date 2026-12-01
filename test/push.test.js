@@ -41,11 +41,12 @@ test('push checks only descendants and accepts remotely published gitlinks', asy
     if (parent?.filename.endsWith(`${path.sep}ops.js`)) {
       if (id === './git') return { git, gitTry, gitOk: async (cwd, args) => (await gitTry(cwd, args)) !== undefined };
       if (id === './ctx') return { ctx: { repos: { treeOf: async () => { treeScans++; return tree; }, changed() {} } } };
-      if (id === './repos') return { repoName: path.basename };
+      if (id === './repos') return { repoName: path.basename, samePath: (a, b) => a === b };
       if (id === './uris') return {};
     }
     return load.call(this, id, parent, main);
   };
+  delete require.cache[require.resolve('../out/ops.js')];
   const ops = require('../out/ops.js');
   Module._load = load;
   try {

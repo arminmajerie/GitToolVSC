@@ -68,6 +68,46 @@ export function tempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'vscgit-'));
 }
 
+interface CommitData { tree: string; author: Record<string, string>; message: string }
+
+async function readCommit(repo: string, hash: string): Promise<CommitData> {
+  const raw = await git(repo, ['cat-file', 'commit', hash]);
+  const split = raw.indexOf('\n\n');
+  const header = split < 0 ? raw : raw.slice(0, split);
+  const tree = /^tree ([0-9a-f]+)$/m.exec(header)?.[1];
+  const a = /^author (.*) <(.*)> (\d+ [+-]\d{4})$/m.exec(header);
+  if (!tree || !a) throw new Error(`Cannot read commit ${short(hash)}.`);
+  return {
+    tree,
+    author: { GIT_AUTHOR_NAME: a[1], GIT_AUTHOR_EMAIL: a[2], GIT_AUTHOR_DATE: '@' + a[3] },
+    message: split < 0 ? '' : raw.slice(split + 2)
+  };
+}
+
+async function commitTree(repo: string, tree: string, parent: string | undefined, author: Record<string, string>, message: string): Promise<string> {
+  return (await git(repo, ['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-F', '-'], { input: message, env: author })).trim();
+}
+
+/**
+ * Rewrites commits whose trees do not change (reword, squash of adjacent commits) without a rebase:
+ * nothing is checked out, so it is fast in big repositories and cannot conflict.
+ * `first` replaces p.list[0..skip); the commits after it are re-created unchanged on top.
+ */
+async function rewriteInPlace(repo: string, p: Plan, skip: number, first: { tree: string; author: Record<string, string>; message: string }, title: string): Promise<void> {
+  const branch = await ops.currentBranch(repo);
+  const head = p.list[p.list.length - 1].hash;
+  let tip: string | undefined;
+  await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title }, async () => {
+    tip = await commitTree(repo, first.tree, p.base, first.author, first.message);
+    for (const c of p.list.slice(skip)) {
+      const d = await readCommit(repo, c.hash);
+      tip = await commitTree(repo, d.tree, tip, d.author, d.message);
+    }
+  });
+  // The expected old value makes the update fail instead of losing commits made meanwhile.
+  await ops.run(repo, ['update-ref', '-m', `${title} (Git Tool)`, `refs/heads/${branch}`, tip!, head], { title });
+}
+
 function subjectList(hashes: string[], list: Plan['list']): string {
   const m = new Map(list.map(c => [c.hash, c.subject]));
   return hashes.map(h => `${short(h)}  ${m.get(h) ?? ''}`).join('\n');
@@ -86,9 +126,14 @@ export async function squashCommits(repo: string, hashes: string[]): Promise<voi
   const sorted = await oldestFirst(repo, hashes);
   const p = await plan(repo, sorted[0], sorted);
   const subjects = sorted.map(h => p.list.find(c => c.hash === h)?.subject ?? '');
-  const msg = await prompt.input({ title: `Squash ${sorted.length} commits`, prompt: 'Commit message of the squashed commit', value: subjects.join('; ') });
+  const msg = await prompt.inputOnTop({ title: `Squash ${sorted.length} commits`, prompt: 'Commit message of the squashed commit', value: subjects.join('; ') });
   if (!msg?.trim()) return;
   if (!(await confirmRewrite(repo, sorted[0], `Squash ${sorted.length} commits into one?`, subjectList(sorted, p.list)))) return;
+  if (sorted.every((h, i) => p.list[i]?.hash === h)) {
+    const oldest = await readCommit(repo, sorted[0]);
+    const newest = await readCommit(repo, sorted[sorted.length - 1]);
+    return rewriteInPlace(repo, p, sorted.length, { tree: newest.tree, author: oldest.author, message: msg.trim() + '\n' }, 'Squashing commits');
+  }
   const tmp = tempDir();
   const msgFile = path.join(tmp, 'message');
   fs.writeFileSync(msgFile, msg.trim() + '\n', 'utf8');
@@ -110,19 +155,12 @@ export async function editMessage(repo: string, hash: string): Promise<void> {
   if (hash === head) return ops.editHeadMessage(repo);
   const old = (await git(repo, ['log', '-1', '--format=%B', hash])).replace(/\s+$/, '');
   const [subject, ...rest] = old.split('\n');
-  const s = await prompt.input({ title: `Edit Commit Message of ${short(hash)}`, value: subject });
+  const s = await prompt.inputOnTop({ title: `Edit Commit Message of ${short(hash)}`, value: subject });
   if (!s?.trim() || s === subject) return;
   const p = await plan(repo, hash, [hash]);
   if (!(await confirmRewrite(repo, hash, `Reword ${short(hash)}?`, `${subject}\n\u2192 ${s}`))) return;
-  const tmp = tempDir();
-  const msgFile = path.join(tmp, 'message');
-  fs.writeFileSync(msgFile, [s, ...rest].join('\n') + '\n', 'utf8');
-  const lines: string[] = [];
-  for (const c of p.list) {
-    lines.push(`pick ${c.hash} ${c.subject}`);
-    if (c.hash === hash) lines.push(`exec git commit --amend --only -F '${posix(msgFile)}'`);
-  }
-  await runTodo(repo, p.base, lines, tmp, 'Editing commit message');
+  const original = await readCommit(repo, hash);
+  await rewriteInPlace(repo, p, 1, { ...original, message: [s, ...rest].join('\n') + '\n' }, 'Editing commit message');
 }
 
 /** "Fixup...": commits the staged changes as a fixup of the commit and autosquashes it. */

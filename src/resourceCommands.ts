@@ -54,17 +54,31 @@ export function pathspec(paths: string[]): { args: string[]; input: string } {
   return { args: ['--pathspec-from-file=-', '--pathspec-file-nul'], input: paths.map(p => p || '.').join('\0') };
 }
 
+/** Stages paths; paths gone from disk are removed from the index, and paths Git no longer tracks are skipped. */
+export async function addPaths(repo: string, paths: string[]): Promise<void> {
+  const present: string[] = [];
+  const gone: string[] = [];
+  for (const p of paths) (fs.existsSync(path.join(repo, p || '.')) ? present : gone).push(p);
+  if (present.length) {
+    const ps = pathspec(present);
+    await ops.run(repo, ['add', '-A', '-f', ...ps.args], { input: ps.input });
+  }
+  if (gone.length) {
+    // git add fails with "did not match any files" when a deleted path is no longer in the index.
+    const ps = pathspec(gone);
+    await ops.run(repo, ['rm', '--cached', '-r', '-q', '--ignore-unmatch', ...ps.args], { input: ps.input });
+  }
+}
+
 /** Stages only files Git considers addable, so ignored descendants never make the command fail. */
 async function addSelection(repo: string, rels: string[]): Promise<void> {
   const scope = rels.length ? rels.map(p => p || '.') : ['.'];
   const listed = await git(repo, ['ls-files', '-c', '-o', '--exclude-standard', '-z', '--', ...scope]);
   const files = listed.split('\0').filter(Boolean);
   if (!files.length) return;
-  const ps = pathspec(files);
-  // The list is already filtered by ls-files --exclude-standard. -f is safe here:
-  // it only force-adds exact paths from that filtered list, including tracked files
-  // located below an ignored directory.
-  await ops.run(repo, ['add', '-A', '-f', ...ps.args], { input: ps.input });
+  // The list is already filtered by ls-files --exclude-standard, so -f only force-adds
+  // exact paths from it, including tracked files located below an ignored directory.
+  await addPaths(repo, files);
 }
 
 /** Expands a superproject selection so each initialized submodule receives its own add. */

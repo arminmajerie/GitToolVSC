@@ -184,3 +184,11 @@ export async function input(opts: InputOptions): Promise<string | undefined> {
   );
   return reply?.text;
 }
+
+/** VS Code's own input box: drawn above every view and kept open when focus moves elsewhere. */
+export async function inputOnTop(opts: InputOptions): Promise<string | undefined> {
+  return vscode.window.showInputBox({
+    title: opts.title, prompt: opts.prompt, placeHolder: opts.placeHolder, value: opts.value, password: opts.password,
+    validateInput: opts.validateInput, ignoreFocusOut: true
+  });
+}

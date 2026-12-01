@@ -1,8 +1,4 @@
-import { combine } from '@arminmajerie/pragmatic-drag-and-drop/combine';
-import { draggable, dropTargetForElements } from '@arminmajerie/pragmatic-drag-and-drop/element/adapter';
-import { attachClosestEdge, extractClosestEdge, type Edge } from '@arminmajerie/pragmatic-drag-and-drop-hitbox/closest-edge';
-import { For, Show, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
-import { reorderNames } from '../../../src/branchList';
+import { For, Show, createSignal, type JSX } from 'solid-js';
 import { Icon, TButton } from '../shared/Icon';
 import { indent } from '../shared/Tree';
 import { toggled } from '../shared/util';
@@ -19,11 +15,12 @@ function branchTree(list: Ref[], kind: Kind, prefix?: string): BranchItem[] {
   const label = (b: Ref) => kind === 'remote' && prefix ? b.name.slice(prefix.length + 1) : b.name;
   const search = branchSearch().toLowerCase();
   const match = (b: Ref) => !search || b.name.toLowerCase().includes(search);
-  const shown = list.filter(match).map(b => ({ branch: b, kind, label: label(b) }));
-  if (!ui.groupBranches || search || branches()?.customOrder) return shown;
+  const items: BranchItem[] = list.filter(b => b.favorite && match(b)).map(b => ({ branch: b, kind, label: label(b) }));
+  const rest = list.filter(b => !b.favorite);
+  if (!ui.groupBranches || search) return items.concat(rest.filter(match).map(b => ({ branch: b, kind, label: label(b) })));
   interface Dir { dirs: Map<string, Dir>; leaves: BranchItem[] }
   const root: Dir = { dirs: new Map(), leaves: [] };
-  for (const b of list.filter(b => !b.favorite && match(b))) {
+  for (const b of rest) {
     const parts = label(b).split('/');
     const leaf = parts.pop()!;
     let n = root;
@@ -37,53 +34,23 @@ function branchTree(list: Ref[], kind: Kind, prefix?: string): BranchItem[] {
     ...[...n.dirs].sort((a, b) => a[0].localeCompare(b[0])).map(([name, d]) => ({ folder: name, key: key + '/' + name, children: conv(d, key + '/' + name) })),
     ...n.leaves
   ];
-  const favorites: BranchItem[] = list.filter(b => b.favorite && match(b)).map(b => ({ branch: b, kind, label: label(b) }));
-  return favorites.concat(conv(root, kind + ':' + (prefix || '')));
+  return items.concat(conv(root, kind + ':' + (prefix || '')));
 }
 
 function toggleCollapsed(key: string) {
   setCollapsedBranches(toggled(collapsedBranches(), key));
 }
 
-const BRANCH_DRAG = 'gittool-branch';
-
-function BranchRow(props: { item: Extract<BranchItem, { branch: Ref }>; depth: number; names: string[] }): JSX.Element {
+function BranchRow(props: { item: Extract<BranchItem, { branch: Ref }>; depth: number }): JSX.Element {
   const b = props.item.branch;
   const kind = props.item.kind;
   const isCur = () => kind === 'local' && branches()?.current === b.name;
-  let row!: HTMLDivElement;
-  const [edge, setEdge] = createSignal<Edge | null>(null);
-  const [dragging, setDragging] = createSignal(false);
-  onMount(() => {
-    if (kind === 'tag' || branchSearch()) return;
-    onCleanup(combine(
-      draggable({
-        element: row,
-        getInitialData: () => ({ type: BRANCH_DRAG, kind, name: b.name }),
-        onDragStart: () => setDragging(true),
-        onDrop: () => setDragging(false)
-      }),
-      dropTargetForElements({
-        element: row,
-        canDrop: ({ source }) => source.data.type === BRANCH_DRAG && source.data.kind === kind && source.data.name !== b.name,
-        getData: ({ input, element }) => attachClosestEdge({ name: b.name }, { input, element, allowedEdges: ['top', 'bottom'] }),
-        onDrag: ({ self, source }) => setEdge(source.data.name === b.name ? null : extractClosestEdge(self.data)),
-        onDragLeave: () => setEdge(null),
-        onDrop: ({ self, source }) => {
-          setEdge(null);
-          const place = extractClosestEdge(self.data) === 'bottom' ? 'after' : 'before';
-          const next = reorderNames(props.names, [String(source.data.name)], b.name, place);
-          if (next.join('\n') !== props.names.join('\n')) post({ type: 'reorderBranches', kind, names: next });
-        }
-      })
-    ));
-  });
   const ahead = Number(/ahead (\d+)/.exec(b.track || '')?.[1] || 0);
   const behind = Number(/behind (\d+)/.exec(b.track || '')?.[1] || 0);
   const sel = () => { const s = selectedBranch(); return !!s && s.kind === kind && s.name === b.name; };
   const choose = () => setSelectedBranch({ kind, name: b.name, hash: b.hash });
   return (
-    <div ref={row} class="tree-row branch" classList={{ selected: sel(), current: isCur(), dragging: dragging(), 'drop-before': edge() === 'top', 'drop-after': edge() === 'bottom' }} style={indent(props.depth)}
+    <div class="tree-row branch" classList={{ selected: sel(), current: isCur() }} style={indent(props.depth)}
       title={b.name + (b.upstream ? `\nTracking ${b.upstream} ${b.track || ''}` : '')}
       data-vscode-context={vsCtx({ webviewSection: 'branch', repo: repo(), refName: b.name, branchKind: kind, isCurrent: isCur(), hasUpstream: !!b.upstream })}
       onClick={() => { choose(); post({ type: 'branchFilter', ref: b.name }); }}
@@ -106,7 +73,7 @@ function BranchRow(props: { item: Extract<BranchItem, { branch: Ref }>; depth: n
   );
 }
 
-function BranchItems(props: { items: BranchItem[]; depth: number; names: string[] }): JSX.Element {
+function BranchItems(props: { items: BranchItem[]; depth: number }): JSX.Element {
   return (
     <For each={props.items}>
       {item => 'folder' in item ? (
@@ -115,9 +82,9 @@ function BranchItems(props: { items: BranchItem[]; depth: number; names: string[
             <span class="twisty"><Icon name={collapsedBranches().has(item.key) ? 'chevronRight' : 'chevronDown'} /></span>
             <Icon name="folder" class="ic-folder" /><span class="name">{item.folder}</span>
           </div>
-          <Show when={!collapsedBranches().has(item.key)}><BranchItems items={item.children} depth={props.depth + 1} names={props.names} /></Show>
+          <Show when={!collapsedBranches().has(item.key)}><BranchItems items={item.children} depth={props.depth + 1} /></Show>
         </>
-      ) : <BranchRow item={item} depth={props.depth} names={props.names} />}
+      ) : <BranchRow item={item} depth={props.depth} />}
     </For>
   );
 }
@@ -194,24 +161,21 @@ export function BranchesPane(props: { onHide?: () => void }): JSX.Element {
           <Show when={branches()}>
             {b => (
               <>
-                <div class="tree-row section head-row" title={b().detached && b().current ? `Detached at ${b().current}` : 'Double-click to show only the current branch'} onDblClick={() => post({ type: 'branchFilter', ref: 'HEAD' })}>
+                <div class="tree-row section head-row" title="Double-click to show only the current branch" onDblClick={() => post({ type: 'branchFilter', ref: 'HEAD' })}>
                   <span class="twisty" /><span class="name">HEAD (Current Branch)</span><span class="dim">{b().current || 'detached'}</span>
                 </div>
-                <Section id="local" label="Local" depth={0}><BranchItems items={branchTree(b().local, 'local')} depth={1} names={b().local.map(r => r.name)} /></Section>
+                <Section id="local" label="Local" depth={0}><BranchItems items={branchTree(b().local, 'local')} depth={1} /></Section>
                 <Section id="remote" label="Remote" depth={0}>
                   <For each={remoteNames()}>
-                    {rn => {
-                      const rows = b().remote.filter(r => r.name.startsWith(rn + '/'));
-                      return (
+                    {rn => (
                       <Section id={'remote:' + rn} label={rn} depth={1}>
-                        <BranchItems items={branchTree(rows, 'remote', rn)} depth={2} names={b().remote.map(r => r.name)} />
+                        <BranchItems items={branchTree(b().remote.filter(r => r.name.startsWith(rn + '/')), 'remote', rn)} depth={2} />
                       </Section>
-                      );
-                    }}
+                    )}
                   </For>
                 </Section>
                 <Show when={b().tags.length}>
-                  <Section id="tags" label={`Tags (${b().tags.length})`} depth={0}><BranchItems items={branchTree(b().tags, 'tag')} depth={1} names={[]} /></Section>
+                  <Section id="tags" label={`Tags (${b().tags.length})`} depth={0}><BranchItems items={branchTree(b().tags, 'tag')} depth={1} /></Section>
                 </Show>
               </>
             )}

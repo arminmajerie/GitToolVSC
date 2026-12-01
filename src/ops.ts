@@ -6,12 +6,14 @@ import { ctx } from './ctx';
 import { git, GitError, gitOk, gitTry, output } from './git';
 import { escapeBre, parseRefs, parseStashList, parseStatus, REF_FORMAT, RefInfo, repoFromUrl, StashEntry } from './parse';
 import { repoName, RepoTreeNode, samePath } from './repos';
+import { mapBounded } from './asyncCache';
+import { forEachWave, subtreeDeepestFirst } from './treeOrder';
 import * as prompt from './prompt';
 import { nameStatus, openChanges, short } from './uris';
 import { withIndexLockRetry } from './indexLockRetry';
-import { presentBranches, remoteShort } from './branchList';
 import { applyPushPreparation, planPushPreparation } from './pushPreparation';
 import { checkoutConflictPaths, showCheckoutConflict } from './checkoutConflict';
+import { alignSubmoduleCheckouts } from './submoduleAlign';
 
 export type RefKind = RefInfo['kind'] | 'rev';
 
@@ -42,6 +44,12 @@ export interface RunOpts {
 }
 
 const runQueues = new Map<string, Promise<void>>();
+const activeTitles = new Map<string, string>();
+
+/** Title of the state-changing command this extension is running in the repository, if any. */
+export function activeOperation(repo: string): string | undefined {
+  return activeTitles.get(repo.toLowerCase());
+}
 
 /** Runs a git command that changes state: logs it, shows progress and errors and refreshes the views. */
 export async function run(repo: string, args: string[], opts: RunOpts = {}): Promise<string | undefined> {
@@ -53,6 +61,8 @@ export async function run(repo: string, args: string[], opts: RunOpts = {}): Pro
   const tail = previous.then(() => current);
   runQueues.set(key, tail);
   await previous;
+  activeTitles.set(key, title);
+  ctx.repos.changed(repo);
   try {
     return await vscode.window.withProgress(
       { location: opts.notify ? vscode.ProgressLocation.Notification : vscode.ProgressLocation.Window, title },
@@ -68,6 +78,7 @@ export async function run(repo: string, args: string[], opts: RunOpts = {}): Pro
     showGitError(e);
     return undefined;
   } finally {
+    activeTitles.delete(key);
     ctx.repos.changed(repo);
     release();
     if (runQueues.get(key) === tail) runQueues.delete(key);
@@ -76,22 +87,6 @@ export async function run(repo: string, args: string[], opts: RunOpts = {}): Pro
 
 export async function currentBranch(repo: string): Promise<string | undefined> {
   return (await gitTry(repo, ['symbolic-ref', '--short', '-q', 'HEAD']))?.trim() || undefined;
-}
-
-/** Branch name the UI shows, including a detached HEAD that sits on one branch tip. */
-export async function displayedBranch(repo: string): Promise<{ name?: string; detached: boolean; upstream?: string }> {
-  const symbolic = await currentBranch(repo);
-  const head = (await gitTry(repo, ['rev-parse', 'HEAD']))?.trim() ?? '';
-  if (!head) return { detached: !symbolic };
-  const all = await refs(repo);
-  const presented = presentBranches(
-    head,
-    symbolic,
-    all.filter(r => r.kind === 'local'),
-    all.filter(r => r.kind === 'remote')
-  );
-  const local = presented.local.find(r => r.name === presented.current);
-  return { name: presented.current, detached: presented.detached, upstream: local?.upstream };
 }
 
 export async function refs(repo: string): Promise<RefInfo[]> {
@@ -105,20 +100,20 @@ export async function remotes(repo: string): Promise<string[]> {
 /** A parent commit is only publishable when every gitlink it records is reachable remotely. */
 async function unpublishedSubmodules(repo: string, knownTree?: RepoTreeNode[]): Promise<string[]> {
   const tree = knownTree ?? await ctx.repos.treeOf(repo);
-  const blockers: string[] = [];
-  for (const child of tree) {
-    if (!child.parent || !child.path) continue;
+  const scope = new Set(subtreeDeepestFirst(tree, repo, samePath));
+  const found = await mapBounded(tree, 8, async child => {
+    if (!scope.has(child) || !child.parent || !child.path || samePath(child.repo, repo)) return undefined;
     const relative = path.relative(repo, child.repo);
-    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) continue;
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return undefined;
     const line = await gitTry(child.parent, ['ls-tree', '-z', 'HEAD', '--', child.path]);
     const pointer = line?.match(/^160000 commit ([0-9a-f]+)\t/)?.[1];
-    if (!pointer) continue;
+    if (!pointer) return undefined;
     // Test the commit recorded by the parent, even when the child's checkout
     // has since moved. merge-base does not accept --remotes.
     const published = await git(child.repo, ['for-each-ref', `--contains=${pointer}`, '--format=%(refname)', 'refs/remotes/']);
-    if (!published.trim()) blockers.push(child.path);
-  }
-  return blockers;
+    return published.trim() ? undefined : child.path;
+  });
+  return found.filter((path): path is string => !!path);
 }
 
 export async function userEmail(repo: string): Promise<string> {
@@ -224,10 +219,19 @@ async function branchNameInput(repo: string, title: string, value = ''): Promise
 
 const OVERWRITE = /would be overwritten by checkout|commit your changes or stash them|overwritten by merge/i;
 
+/** After the selected repository moves, check out the commit every nested submodule records. */
+async function alignAfterCheckout(repo: string): Promise<void> {
+  const failures = await alignSubmoduleCheckouts(repo, (cwd, args) => git(cwd, args));
+  for (const failure of failures) output().appendLine(failure);
+  if (failures.length) showGitError(new Error(failures.join('\n')));
+  ctx.repos.changed(repo);
+}
+
 /** Switches branches; offers Smart Checkout (stash/switch/unstash) when local changes block it. */
 async function switchSmart(repo: string, args: string[]): Promise<void> {
   try {
     await run(repo, args, { throwErrors: true });
+    await alignAfterCheckout(repo);
   } catch (e) {
     if (!(e instanceof GitError) || !OVERWRITE.test(e.message)) {
       showGitError(e);
@@ -243,12 +247,13 @@ async function switchSmart(repo: string, args: string[]): Promise<void> {
     } else if (c === 'stash') {
       if ((await run(repo, ['stash', 'push', '-u', '-m', 'Smart checkout'])) === undefined) return;
       const ok = (await run(repo, args)) !== undefined;
+      if (ok) await alignAfterCheckout(repo);
       const popped = await run(repo, ['stash', 'pop']);
       if (popped === undefined) vscode.window.showWarningMessage('The unstash had conflicts. Resolve them; the changes are still in the stash list.');
       else if (ok) vscode.window.setStatusBarMessage('Smart checkout done', 4000);
     } else if (c === 'discard') {
       const sure = await vscode.window.showWarningMessage('Discard tracked local changes and checkout?', { modal: true, detail: 'Git may discard tracked changes beyond the files listed. Untracked files are not cleaned.' }, 'Discard and Checkout');
-      if (sure) await run(repo, [...args, '--discard-changes']);
+      if (sure && (await run(repo, [...args, '--discard-changes'])) !== undefined) await alignAfterCheckout(repo);
     }
   }
 }
@@ -324,6 +329,7 @@ async function smartCheckout(repo: string, args: string[], target: string, files
   } finally {
     ctx.repos.changed(repo);
   }
+  if (switched) await alignAfterCheckout(repo);
   await fs.promises.rm(backup, { recursive: true, force: true });
   if (skipped.length) void vscode.window.showWarningMessage(`Smart Checkout skipped ${skipped.length} entr${skipped.length === 1 ? 'y' : 'ies'} that are not regular files: ${skipped.join(', ')}`);
   if (switched) vscode.window.setStatusBarMessage(`Smart Checkout: ${target} with ${saved.filter(item => item.keep).length} file(s) carried over`, 5000);
@@ -335,13 +341,7 @@ export async function checkout(repo: string, ref: RefArg): Promise<void> {
     if (await gitOk(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${branch}`])) await switchSmart(repo, ['switch', branch]);
     else await switchSmart(repo, ['switch', '--track', ref.name]);
   } else if (ref.kind === 'local') {
-    if (await gitOk(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${ref.name}`])) await switchSmart(repo, ['switch', ref.name]);
-    else {
-      const upstream = (await refs(repo)).find(r => r.kind === 'remote' && remoteShort(r.name)?.branch === ref.name && r.name.startsWith('origin/'))
-        ?? (await refs(repo)).find(r => r.kind === 'remote' && remoteShort(r.name)?.branch === ref.name);
-      if (!upstream) return void vscode.window.showErrorMessage(`Branch "${ref.name}" does not exist.`);
-      await switchSmart(repo, ['switch', '--track', upstream.name]);
-    }
+    await switchSmart(repo, ['switch', ref.name]);
   } else {
     const c = await vscode.window.showWarningMessage(`Checkout ${short(ref.name)}? HEAD will be detached.`, { modal: true }, 'Checkout');
     if (c) await switchSmart(repo, ['switch', '--detach', ref.name]);
@@ -354,6 +354,28 @@ export async function newBranch(repo: string, startPoint?: string): Promise<void
   const args = ['switch', '-c', name];
   if (startPoint) args.push(startPoint);
   await switchSmart(repo, args);
+  if ((await currentBranch(repo)) !== name) return;
+  const nodes = subtreeDeepestFirst(await ctx.repos.treeOf(repo), repo, samePath).filter(node => !samePath(node.repo, repo));
+  if (!nodes.length) return;
+  const failures: string[] = [];
+  await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `Creating ${name} in ${nodes.length} submodules` }, async () => {
+    await mapBounded(nodes, 8, async node => {
+      try {
+        const head = (await git(node.repo, ['rev-parse', 'HEAD'])).trim();
+        const existing = (await gitTry(node.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]))?.trim();
+        if (existing && existing !== head) {
+          failures.push(`${repoName(node.repo)}: ${name} already points at a different commit`);
+          return;
+        }
+        await git(node.repo, existing ? ['switch', name] : ['switch', '-c', name], { log: true });
+        ctx.repos.changed(node.repo);
+      } catch (e) {
+        failures.push(`${repoName(node.repo)}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    });
+  });
+  if (failures.length) showGitError(new Error(failures.join('\n')));
+  else vscode.window.setStatusBarMessage(`Created ${name} in ${nodes.length + 1} repositories`, 5000);
 }
 
 export async function renameBranch(repo: string, name: string): Promise<void> {
@@ -408,7 +430,23 @@ export async function merge(repo: string, ref?: string): Promise<void> {
     { title: `Merge ${target} into ${(await currentBranch(repo)) ?? 'HEAD'}` }
   );
   if (!mode) return;
-  await run(repo, ['merge', ...mode.args, target], { title: `Merging ${target}` });
+  const nodes = subtreeDeepestFirst(await ctx.repos.treeOf(repo), repo, samePath);
+  const failures: string[] = [];
+  await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: `Merging ${target}` }, async () => {
+    await forEachWave(nodes, 4, samePath, async node => {
+      try { await mergeOne(node.repo, target, mode.args); }
+      catch (e) { failures.push(e instanceof Error ? e.message : String(e)); }
+    });
+  });
+  for (const node of nodes) ctx.repos.changed(node.repo);
+  if (failures.length) showGitError(new Error(failures.join('\n')));
+  else vscode.window.setStatusBarMessage(`Merged ${target} in ${nodes.length} repositor${nodes.length === 1 ? 'y' : 'ies'}`, 4000);
+}
+
+async function mergeOne(repo: string, target: string, args: string[]): Promise<void> {
+  if (!(await gitOk(repo, ['rev-parse', '--verify', '--quiet', `${target}^{commit}`]))) throw new Error(`${repoName(repo)}: bad revision '${target}'`);
+  if (!(await currentBranch(repo))) throw new Error(`${repoName(repo)}: not on a branch`);
+  await git(repo, ['merge', ...args, target], { log: true });
 }
 
 export async function rebase(repo: string, onto?: string): Promise<void> {
@@ -463,30 +501,26 @@ export async function diffWithWorking(repo: string, ref: string): Promise<void> 
 // ---------- sync ----------
 
 export async function push(repo: string, branch?: string, force = false, confirm = true, notify = true, knownTree?: RepoTreeNode[]): Promise<void> {
-  const blockers = await unpublishedSubmodules(repo, knownTree);
+  const tree = knownTree ?? await ctx.repos.treeOf(repo);
+  if (confirm) {
+    const ahead = await unpublishedSubmodules(repo, tree);
+    if (ahead.length) {
+      const accepted = await vscode.window.showInformationMessage(
+        `Push ${ahead.length} submodule(s) before ${repoName(repo)}?`,
+        { modal: true, detail: ahead.join('\n') },
+        'Push All'
+      );
+      if (!accepted) return;
+      const nodes = subtreeDeepestFirst(tree, repo, samePath).filter(node => node.path && ahead.includes(node.path));
+      await forEachWave(nodes, 4, samePath, async node => { await push(node.repo, undefined, false, false, false, tree); });
+    }
+  }
+  const blockers = await unpublishedSubmodules(repo, tree);
   if (blockers.length) {
     if (!confirm) throw new Error(`${repoName(repo)}: push blocked by unpublished submodules: ${blockers.join(', ')}`);
     return void vscode.window.showErrorMessage(`Push blocked: push these submodules first: ${blockers.join(', ')}`);
   }
   let b = branch ?? (await currentBranch(repo));
-  if (!b) {
-    const shown = await displayedBranch(repo);
-    if (shown.name && shown.detached) {
-      const local = await gitOk(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${shown.name}`]);
-      if (!local) {
-        const upstream = shown.upstream ? remoteShort(shown.upstream) : undefined;
-        const names = await remotes(repo);
-        if (!names.length) { if (!confirm) throw new Error(`${repoName(repo)}: no remote configured.`); return void vscode.window.showErrorMessage('The repository has no remotes. Use Manage Remotes first.'); }
-        const remote = upstream?.remote && names.includes(upstream.remote) ? upstream.remote : names[0];
-        const target = upstream?.branch ?? shown.name;
-        if ((await run(repo, ['push', remote, `HEAD:refs/heads/${target}`], { notify, throwErrors: !confirm, title: `Pushing ${target} (${repoName(repo)})` })) !== undefined) {
-          vscode.window.setStatusBarMessage(`Pushed ${target}`, 4000);
-        }
-        return;
-      }
-      b = shown.name;
-    }
-  }
   if (!b) {
     const root = knownTree?.find(node => !node.parent);
     const preferredBranch = root && root.repo !== repo ? await currentBranch(root.repo) : undefined;
@@ -528,40 +562,7 @@ export async function push(repo: string, branch?: string, force = false, confirm
   if (force) args.push('--force');
   else if (c !== 'Push') args.push('--force-with-lease');
   args.push(remote, `${b}:${target}`);
-  if ((await run(repo, args, { notify, throwErrors: !confirm, title: `Pushing ${b} (${repoName(repo)})` })) !== undefined) vscode.window.setStatusBarMessage(`Pushed ${b}`, 4000);
-}
-
-function descendantsOf(tree: RepoTreeNode[], repo: string): RepoTreeNode[] {
-  const parentOf = new Map(tree.map(node => [node.repo, node.parent]));
-  const inside = (node: RepoTreeNode): boolean => {
-    let parent = node.parent;
-    const seen = new Set<string>();
-    while (parent && !seen.has(parent)) {
-      if (samePath(parent, repo)) return true;
-      seen.add(parent);
-      parent = parentOf.get(parent);
-    }
-    return false;
-  };
-  return tree.filter(inside).sort((a, b) => b.repo.length - a.repo.length);
-}
-
-async function pullOne(repo: string, mode: string): Promise<string | undefined> {
-  const symbolic = await currentBranch(repo);
-  if (symbolic) {
-    const result = await run(repo, ['pull', mode], { notify: true, throwErrors: true, title: `Pulling ${repoName(repo)}` });
-    return result === undefined ? `${repoName(repo)}: pull failed` : undefined;
-  }
-  const shown = await displayedBranch(repo);
-  if (!shown.name) return `${repoName(repo)}: detached HEAD is not on a branch tip`;
-  const upstream = shown.upstream ? remoteShort(shown.upstream) : undefined;
-  if (!upstream) return `${repoName(repo)}: ${shown.name} has no upstream`;
-  const local = await gitOk(repo, ['show-ref', '--verify', '--quiet', `refs/heads/${shown.name}`]);
-  const fetchRef = local ? `${upstream.branch}:${shown.name}` : upstream.branch;
-  await run(repo, ['fetch', upstream.remote, fetchRef], { notify: true, throwErrors: true, title: `Fetching ${shown.name} (${repoName(repo)})` });
-  const onto = local ? shown.name : shown.upstream!;
-  await run(repo, ['merge', '--ff-only', onto], { notify: true, throwErrors: true, title: `Fast-forwarding ${shown.name} (${repoName(repo)})` });
-  return undefined;
+  if ((await run(repo, args, { notify, throwErrors: !confirm, title: `Pushing ${b} (${repoName(repo)})` })) !== undefined && notify) vscode.window.setStatusBarMessage(`Pushed ${b}`, 4000);
 }
 
 export async function pull(repo: string): Promise<void> {
@@ -571,24 +572,33 @@ export async function pull(repo: string): Promise<void> {
     { label: 'Rebase', description: 'git pull --rebase', arg: '--rebase' },
     { label: 'Fast-forward only', description: 'git pull --ff-only', arg: '--ff-only' }
   ].sort((a, b) => Number(b.arg === last) - Number(a.arg === last));
-  const shown = await displayedBranch(repo);
-  const m = await prompt.pick(modes, { title: `Pull into ${shown.name ?? 'HEAD'} (${repoName(repo)})` });
+  const m = await prompt.pick(modes, { title: `Pull into ${(await currentBranch(repo)) ?? 'HEAD'} (${repoName(repo)})` });
   if (!m) return;
   await ctx.ext.globalState.update('vscgit.pullMode', m.arg);
-  const tree = await ctx.repos.treeOf(repo).catch(() => [{ repo }]);
-  const targets = [...descendantsOf(tree, repo).map(node => node.repo), repo];
-  const errors: string[] = [];
-  for (const target of targets) {
-    try {
-      const error = await pullOne(target, m.arg);
-      if (error) errors.push(error);
-    } catch (e) {
-      errors.push(`${repoName(target)}: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}`);
-    }
+  const nodes = subtreeDeepestFirst(await ctx.repos.treeOf(repo), repo, samePath);
+  const failures: string[] = [];
+  await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Pulling ${nodes.length} repositor${nodes.length === 1 ? 'y' : 'ies'}` }, async () => {
+    await forEachWave(nodes, 4, samePath, async node => {
+      try { await pullOne(node.repo, m.arg); }
+      catch (e) { failures.push(`${repoName(node.repo)}: ${e instanceof Error ? e.message : String(e)}`); }
+    });
+  });
+  for (const node of nodes) ctx.repos.changed(node.repo);
+  if (!failures.length) await alignAfterCheckout(repo);
+  if (failures.length) showGitError(new Error(failures.join('\n')));
+  else vscode.window.setStatusBarMessage(`Pulled ${nodes.length} repositor${nodes.length === 1 ? 'y' : 'ies'}`, 4000);
+}
+
+async function pullOne(repo: string, mode: string): Promise<void> {
+  let branch = await currentBranch(repo);
+  if (!branch) {
+    const pointed = (await gitTry(repo, ['for-each-ref', '--points-at', 'HEAD', '--format=%(refname:short)', 'refs/heads']))?.split(/\r?\n/).map(name => name.trim()).filter(Boolean) ?? [];
+    if (pointed.length !== 1) throw new Error('not on a branch');
+    await git(repo, ['switch', pointed[0]], { log: true });
+    branch = pointed[0];
   }
-  if (errors.length) void vscode.window.showErrorMessage(`Pull finished with ${errors.length} problem(s).`, 'Show Output').then(choice => { if (choice) output().show(); });
-  else vscode.window.setStatusBarMessage(targets.length > 1 ? `Pulled ${targets.length} repositories` : 'Pulled', 4000);
-  if (errors.length) output().appendLine(errors.join('\n'));
+  if (!branch) throw new Error('not on a branch');
+  await git(repo, ['pull', mode], { log: true });
 }
 
 export async function fetch(repo: string): Promise<void> {
@@ -797,7 +807,7 @@ export async function undoCommit(repo: string): Promise<void> {
 export async function editHeadMessage(repo: string): Promise<void> {
   const msg = await git(repo, ['log', '-1', '--format=%B']);
   const [subject, ...rest] = msg.replace(/\s+$/, '').split('\n');
-  const s = await prompt.input({ title: 'Edit Commit Message', value: subject });
+  const s = await prompt.inputOnTop({ title: 'Edit Commit Message', value: subject });
   if (s === undefined || !s.trim()) return;
   await run(repo, ['commit', '--amend', '--only', '-m', [s, ...rest].join('\n')]);
 }

@@ -25,6 +25,7 @@ function loadCommitView() {
       if (id === './ops') return { run: async (repo, args, opts = {}) => gitAt(repo, args, opts.input), push: async () => {}, currentBranch: async () => 'main' };
       if (id === './resourceCommands') return {
         pathspec: paths => ({ args: ['--pathspec-from-file=-', '--pathspec-file-nul'], input: paths.join('\0') }),
+        addPaths: async (repo, paths) => { gitAt(repo, ['add', '-A', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], paths.join('\0')); },
         rollback: async () => {}
       };
       if (id === './repos') return { samePath: (a, b) => a.toLowerCase() === b.toLowerCase(), repoName: path.basename };

@@ -9,7 +9,7 @@ import * as ops from './ops';
 import * as prompt from './prompt';
 import { FileChange, groupStatus, parseNameStatus, parseStatus, StatusGroups, StashEntry } from './parse';
 import { repoName, samePath, RepoTreeNode } from './repos';
-import { pathspec, rollback } from './resourceCommands';
+import { addPaths, pathspec, rollback } from './resourceCommands';
 import { dependencyOrder } from './targetGrouping';
 import { applyPushPreparation, planPushPreparation } from './pushPreparation';
 import { mapBounded } from './asyncCache';
@@ -47,8 +47,7 @@ export function commitPlan(groups: StatusGroups, checked: { staged: Set<string>;
 }
 
 export async function stagePaths(repo: string, paths: string[]): Promise<void> {
-  const ps = pathspec(paths);
-  await ops.run(repo, ['add', '-A', '-f', ...ps.args], { input: ps.input });
+  await addPaths(repo, paths);
 }
 
 export async function unstagePaths(repo: string, paths: string[]): Promise<void> {
@@ -246,7 +245,7 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
     const loadStatus = async (node: RepoTreeNode) => {
       const key = node.repo.toLowerCase();
       const cached = this.statusCache.get(key);
-      if (!this.dirtyRepos.has(key) && !this.metaDirtyRepos.has(key) && cached && Date.now() - (this.statusLoadedAt.get(key) ?? 0) < 5000) return structuredClone(cached);
+      if (!this.dirtyRepos.has(key) && !this.metaDirtyRepos.has(key) && cached && Date.now() - (this.statusLoadedAt.get(key) ?? 0) < 5000) return { ...structuredClone(cached), busy: ops.activeOperation(node.repo) };
       // Saving a working tree file cannot change branch, stashes or rebase state: only re-run status.
       const metaFresh = cached && this.dirtyRepos.has(key) && !this.metaDirtyRepos.has(key);
       this.metaDirtyRepos.delete(key);
@@ -262,7 +261,7 @@ export class CommitView implements vscode.WebviewViewProvider, vscode.Disposable
       const status = { ...node, repoName: repoName(node.repo), branch, state, stashes, sync, childPaths: tree.filter(child => samePath(child.parent ?? '', node.repo) && child.path).map(child => child.path!), ...groups };
       this.statusCache.set(key, structuredClone(status));
       this.statusLoadedAt.set(key, Date.now());
-      return status;
+      return { ...status, busy: ops.activeOperation(node.repo) };
     };
     const statuses: Awaited<ReturnType<typeof loadStatus>>[] = new Array(tree.length);
     let next = 0;

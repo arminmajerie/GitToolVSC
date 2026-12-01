@@ -2,7 +2,7 @@
   "name": "gittoolvsc",
   "displayName": "Git Tool",
   "description": "A complete Git tool for VS Code: Git context menu, log with graph and branches, file history, blame, commit and shelf panels, interactive rebase.",
-  "version": "0.1.0",
+  "version": "1.0.5",
   "publisher": "local",
   "repository": {
     "type": "git",
